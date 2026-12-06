@@ -52,8 +52,10 @@ describe('readBrief', () => {
 describe('briefVerdict', () => {
   it('too big needs both the probability and the expected steps', () => {
     const c = cfg();
-    expect(briefVerdict(signals({ tooBig: 0.9, steps: 250 }), c, false)).toBe('big');
-    expect(briefVerdict(signals({ tooBig: 0.9, steps: 30 }), c, false)).toBe('ok');
+    expect(briefVerdict(signals({ tooBig: 0.97, steps: 250 }), c, false)).toBe('big');
+    // Likely but not near-certain: two thirds of such tasks did not run long, so no refusal.
+    expect(briefVerdict(signals({ tooBig: 0.9, steps: 250 }), c, false)).toBe('ok');
+    expect(briefVerdict(signals({ tooBig: 0.97, steps: 30 }), c, false)).toBe('ok');
     expect(briefVerdict(signals({ tooBig: 0.3, steps: 600 }), c, false)).toBe('ok');
   });
   it('a thin brief matters only for a lighter model', () => {

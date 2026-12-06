@@ -156,6 +156,26 @@ will rewrite it in full anyway.
 Not yet verified in the live app: that `$.command.run({ command: 'clear' })`
 is available to the mod in the Claude app (in tests it is on a fake engine).
 
+### Auto fresh (0.3.28)
+
+`handoff.autoFresh` (on) does `/jevg fresh` without the command. When the person
+types a message and all of these hold, the mod holds the message, makes a capsule
+without a brief, clears the chat and sends the message in with the capsule:
+
+- the context is at least `handoff.autoFreshAtTokens` (150k);
+- the main loop's cache went cold (a pause longer than the cache TTL), so the next
+  turn would rewrite the whole context anyway and clearing loses nothing cached;
+- Jev's `new_topic` is at least `handoff.autoFreshAt` (0.85); Jev is asked only
+  after the cheap checks pass;
+- the message is not a command, a bare "go on", a capsule reference, and has no
+  attachments (a held message is resent as text);
+- no handoff or clear is under way, and no auto fresh ran in the last 10 minutes.
+
+A wrong clear is cheap: the capsule links the full history. If `/clear` fails, the
+message goes into the same chat as it is and auto fresh stays off until a restart.
+The ledger marks the capsule `handoff.auto` with `handoff.newTopic`, and a message
+Jev judged not new gets a `hint` line with its `new_topic`.
+
 ## 5. Overlap with built-in Claude Code mechanisms (verified October 5)
 
 - **Large Bash outputs.** A command with ~1 MB of output: Claude Code saved it to

@@ -36,13 +36,13 @@ export type Price = { input: number; output: number; cacheRead: number; write5m:
 
 /** $ per million tokens; for a family in LONG_PRICES, the rate for prompts up to its threshold. */
 export const PRICES: Record<Family, Price> = {
-  // Fable 5.2: $8 input / $40 output (2026-11). Its cache prices were not given: Fable 5.1's card
-  // scaled by the same -20% (read 0.25 → 0.2, writes 1.25× and 2× the input). Correct them here
-  // when the published figures are known: cache reads are most of a long session's cost.
+  // Fable 5.2: $8 input / $40 output, cache read $0.20, writes $10 (5 minutes) and $16 (1 hour),
+  // as the pricing page had them on 2026-11-19.
   fable: { input: 8, output: 40, cacheRead: 0.2, write5m: 10, write1h: 16 },
   fable5: { input: 10, output: 50, cacheRead: 0.25, write5m: 12.5, write1h: 20 },
   opus: { input: 4, output: 20, cacheRead: 0.2, write5m: 5, write1h: 8 },
-  sonnet: { input: 2, output: 10, cacheRead: 0.2, write5m: 2.5, write1h: 4 },
+  // Cache reads at $0.10 since 2026-10-07 (was $0.20).
+  sonnet: { input: 2, output: 10, cacheRead: 0.1, write5m: 2.5, write1h: 4 },
   haiku: { input: 0.1, output: 0.5, cacheRead: 0.01, write5m: 0.125, write1h: 0.2 },
   haiku4: { input: 1, output: 5, cacheRead: 0.1, write5m: 1.25, write1h: 2 },
 };

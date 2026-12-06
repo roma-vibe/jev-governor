@@ -4,7 +4,9 @@ import { parseChatFable, readChatFable, resolveConfig, withChatFable } from '../
 import { modelLabel } from '../hooks/lib/providers.ts';
 import { addStepUsage, archiveOf, learnTurn, noteToolResult, S, stepKey, turnUsageParts } from '../hooks/mod/state.ts';
 import {
+  abHalf,
   capEffort,
+  capSubagentEffort,
   chooseEffort,
   decideMain,
   decideSubagent,
@@ -13,6 +15,7 @@ import {
   fixedModel,
   looksLikeReading,
   isShortFollowUp,
+  LADDER_HINT,
   mainQuestions,
   readSignals,
   subagentQuestions,
@@ -170,6 +173,57 @@ describe('decideMain', () => {
   });
 });
 
+describe('decideMain with mainUpgradeRiskyOnly (model ladder)', () => {
+  const base = { freeSwitch: false, contextTokens: 120_000, pressure: 0 as const, currentTier: 'standard' as const };
+  const ladder = resolveConfig({ router: { mainDowngrade: true, mainUpgradeRiskyOnly: true } });
+  const hard = signals({ pStrong: 0.95 });
+
+  it('keeps the old rule with the key off: a hard turn moves up on a warm cache, no hint', () => {
+    expect(cfg.router.mainUpgradeRiskyOnly).toBe(false);
+    const d = decideMain(hard, base, cfg);
+    expect(d).toMatchObject({ tier: 'strong', switched: true });
+    expect(d).not.toHaveProperty('ladderHint');
+    expect(decideMain(hard, base, resolveConfig({ router: { mainUpgradeRiskyOnly: false } })).tier).toBe('strong');
+  });
+
+  it('on a warm cache a hard but not risky turn stays on sonnet and carries the hint', () => {
+    const d = decideMain(hard, base, ladder);
+    expect(d).toMatchObject({ tier: 'standard', switched: false, ladderHint: true });
+    expect(d.reasons.join()).toContain('model ladder');
+  });
+
+  it('on a warm cache a risky turn still moves up, without the hint', () => {
+    const d = decideMain(signals({ pStrong: 0.7, risky: 0.9 }), base, ladder);
+    expect(d).toMatchObject({ tier: 'strong', switched: true });
+    expect(d).not.toHaveProperty('ladderHint');
+    // Risky, but P(strong) below upgradeAt: not enough to move.
+    expect(decideMain(signals({ pStrong: 0.2, risky: 0.9 }), base, ladder)).toMatchObject({ tier: 'standard' });
+  });
+
+  it('gives no hint for an easy turn, or when the chat is already on opus', () => {
+    expect(decideMain(signals({ pStrong: 0.3 }), base, ladder)).not.toHaveProperty('ladderHint');
+    expect(decideMain(hard, { ...base, currentTier: 'strong' }, ladder)).not.toHaveProperty('ladderHint');
+  });
+
+  it('at a cheap switch point (cold cache, small context) behaves as before: hard turns move up, no hint', () => {
+    for (const ctx of [{ freeSwitch: true }, { contextTokens: 10_000 }]) {
+      const d = decideMain(hard, { ...base, ...ctx }, ladder);
+      expect(d).toMatchObject({ tier: 'strong', switched: true });
+      expect(d).not.toHaveProperty('ladderHint');
+    }
+    const mid = signals({ pStrong: 0.65 });
+    expect(decideMain(mid, { ...base, freeSwitch: true }, ladder).tier).toBe('strong');
+    expect(decideMain(mid, base, ladder)).toMatchObject({ tier: 'standard' });
+    expect(decideMain(mid, base, ladder)).not.toHaveProperty('ladderHint');
+  });
+
+  it('exports the hint text', () => {
+    expect(LADDER_HINT.startsWith('<ladder-note>This turn looks hard. Stay on this model')).toBe(true);
+    expect(LADDER_HINT.endsWith('would throw away its prompt cache.</ladder-note>')).toBe(true);
+    expect(LADDER_HINT).toContain('(Agent with model "opus")');
+  });
+});
+
 describe('effort', () => {
   it('follows a confident score, falls back when unsure, caps under pressure', () => {
     expect(chooseEffort(signals({ effortExpected: 3.2 }), 0, cfg, [])).toBe('xhigh');
@@ -250,15 +304,16 @@ describe('decideSubagent', () => {
 });
 
 describe('Fable mode', () => {
-  const fable = resolveConfig({ fable: { enabled: true } });
+  // Helpers pinned too: the mode as it was before `fable.helpers` (tests/fablehelpers.test.ts has the routed default).
+  const fable = resolveConfig({ fable: { enabled: true, helpers: 'fable' } });
   const effort = (score: number) => ({ score, confidence: 0.9, probabilities: { [String(score)]: 1 } });
 
   it('is off by default, names Fable 5.2 and keeps a model set by hand', () => {
-    expect(cfg.fable).toEqual({ enabled: false, model: 'claude-fable-5-2', maxEffort: 'max' });
+    expect(cfg.fable).toEqual({ enabled: false, advisor: false, model: 'claude-fable-5-2', maxEffort: 'max', helpers: 'routed' });
     expect(fixedModel(cfg)).toBeUndefined();
     expect(fixedModel(fable)).toBe('claude-fable-5-2');
     expect(fixedModel(resolveConfig({ fable: { enabled: true, model: ' claude-fable-5-3 ' } }))).toBe('claude-fable-5-3');
-    expect(resolveConfig({ fable: { enabled: 'yes', model: '', maxEffort: 'huge' } }).fable).toEqual({ enabled: false, model: 'claude-fable-5-2', maxEffort: 'max' });
+    expect(resolveConfig({ fable: { enabled: 'yes', model: '', maxEffort: 'huge' } }).fable).toEqual({ enabled: false, advisor: false, model: 'claude-fable-5-2', maxEffort: 'max', helpers: 'routed' });
   });
 
   it('stops every effort at the mode\'s maximum, and only while the mode is on', () => {
@@ -327,7 +382,9 @@ describe('a chat\'s own Fable mode (/jevg chat …)', () => {
     expect(parseChatFable('fable:max')).toEqual({ on: true, maxEffort: 'max' });
     expect(parseChatFable(' Fable:High ')).toEqual({ on: true, maxEffort: 'high' });
     expect(parseChatFable('fable low')).toEqual({ on: true, maxEffort: 'low' });
-    expect(parseChatFable('default')).toEqual({ on: false });
+    expect(parseChatFable('default')).toEqual({ on: false, advisor: false });
+    expect(parseChatFable('fable:call')).toEqual({ on: false, advisor: true });
+    expect(parseChatFable('fable advisor')).toEqual({ on: false, advisor: true });
     expect(parseChatFable('auto')).toBe('auto');
     for (const bad of ['fable:huge', 'fable:', 'fables', 'on', 'off', '']) expect([bad, parseChatFable(bad)]).toEqual([bad, undefined]);
   });
@@ -336,9 +393,9 @@ describe('a chat\'s own Fable mode (/jevg chat …)', () => {
     const off = resolveConfig({ fable: { maxEffort: 'high' } });
     const on = resolveConfig({ fable: { enabled: true, maxEffort: 'high' } });
     expect(withChatFable(off, undefined)).toBe(off);
-    expect(withChatFable(off, { on: true }).fable).toEqual({ enabled: true, model: 'claude-fable-5-2', maxEffort: 'high' });
+    expect(withChatFable(off, { on: true }).fable).toEqual({ enabled: true, advisor: false, model: 'claude-fable-5-2', maxEffort: 'high', helpers: 'routed' });
     expect(withChatFable(off, { on: true, maxEffort: 'max' }).fable.maxEffort).toBe('max');
-    expect(withChatFable(on, { on: false }).fable).toEqual({ enabled: false, model: 'claude-fable-5-2', maxEffort: 'high' });
+    expect(withChatFable(on, { on: false }).fable).toEqual({ enabled: false, advisor: false, model: 'claude-fable-5-2', maxEffort: 'high', helpers: 'routed' });
     // Only the fable block differs; the given settings are not changed.
     expect(withChatFable(off, { on: true }).router).toBe(off.router);
     expect(off.fable.enabled).toBe(false);
@@ -346,9 +403,24 @@ describe('a chat\'s own Fable mode (/jevg chat …)', () => {
     expect(fixedModel(withChatFable(on, { on: false }))).toBeUndefined();
   });
 
+  it('turns Fable on call on or off for the chat, over the settings', () => {
+    const call = resolveConfig({ fable: { advisor: true } });
+    const off = resolveConfig({});
+    expect(off.fable.advisor).toBe(false);
+    expect(call.fable.advisor).toBe(true);
+    expect(withChatFable(off, { on: false, advisor: true }).fable).toMatchObject({ enabled: false, advisor: true });
+    // `default`, and a chat's "off" stored before on call existed, mean no Fable at all.
+    expect(withChatFable(call, { on: false, advisor: false }).fable.advisor).toBe(false);
+    expect(withChatFable(call, { on: false }).fable.advisor).toBe(false);
+    // Everything on Fable keeps the settings' on-call choice for later; it is not used meanwhile.
+    expect(withChatFable(call, { on: true }).fable).toMatchObject({ enabled: true, advisor: true });
+  });
+
   it('reads a stored choice back and drops a malformed one', () => {
     expect(readChatFable({ on: true, maxEffort: 'xhigh' })).toEqual({ on: true, maxEffort: 'xhigh' });
     expect(readChatFable({ on: false, maxEffort: 'xhigh' })).toEqual({ on: false });
+    expect(readChatFable({ on: false, advisor: true })).toEqual({ on: false, advisor: true });
+    expect(readChatFable({ on: true, advisor: true })).toEqual({ on: true });
     expect(readChatFable({ on: true, maxEffort: 'huge' })).toEqual({ on: true });
     expect(readChatFable({ on: 'yes' })).toBeUndefined();
     expect(readChatFable(undefined)).toBeUndefined();
@@ -521,5 +593,48 @@ describe('turn usage and tool errors (0.3.4)', () => {
     expect(archiveOf(`cat ${d}/outputs/s-1/folded/a.md`, d)).toBe('folded');
     expect(archiveOf(`cat ${d}/outputs/s-1/toolu_1.txt`, d)).toBe('trim');
     expect(archiveOf('/p/s/tool-results/x.txt', d)).toBe('tool-results');
+  });
+});
+
+describe('capSubagentEffort', () => {
+  const xhigh = { tier: 'strong' as const, effort: 'xhigh' as const, switched: false, reasons: [] };
+  const on = resolveConfig({ router: { subagentEffortCap: 'on' } });
+  const off = resolveConfig({ router: { subagentEffortCap: 'off' } });
+  const about = { risky: 0.1, pinned: false, key: 'Build the export page' };
+
+  it('is a comparison by default, with high as the ceiling', () => {
+    expect(resolveConfig({}).router).toMatchObject({ subagentEffortCap: 'ab', subagentMaxEffort: 'high' });
+    expect(resolveConfig({ router: { subagentEffortCap: 'nonsense', subagentMaxEffort: 'medium' } }).router).toMatchObject({ subagentEffortCap: 'ab', subagentMaxEffort: 'medium' });
+  });
+
+  it('lowers an effort above the ceiling and says so', () => {
+    const { decision, cap } = capSubagentEffort(xhigh, about, on);
+    expect(decision.effort).toBe('high');
+    expect(cap).toEqual({ group: 'capped', from: 'xhigh', to: 'high' });
+    expect(decision.reasons.join(' ')).toContain('xhigh → high');
+    expect(xhigh.reasons).toEqual([]);
+  });
+
+  it('leaves alone what is at or below the ceiling, risky tasks, pinned efforts, and everything when off', () => {
+    expect(capSubagentEffort({ ...xhigh, effort: 'high' }, about, on)).toEqual({ decision: { ...xhigh, effort: 'high' } });
+    const risky = capSubagentEffort(xhigh, { ...about, risky: 0.9 }, on);
+    expect(risky.decision.effort).toBe('xhigh');
+    expect(risky.cap).toBeUndefined();
+    expect(capSubagentEffort(xhigh, { ...about, pinned: true }, on).decision).toBe(xhigh);
+    expect(capSubagentEffort(xhigh, about, off).decision).toBe(xhigh);
+  });
+
+  it('in the comparison lowers one half and marks the other as control; the same task always lands in the same half', () => {
+    const ab = resolveConfig({});
+    const keys = Array.from({ length: 200 }, (_, i) => `Task number ${i}: implement module ${i * 7}`);
+    const groups = keys.map((key) => capSubagentEffort(xhigh, { ...about, key }, ab));
+    const capped = groups.filter((g) => g.cap?.group === 'capped');
+    const control = groups.filter((g) => g.cap?.group === 'control');
+    expect(capped.length + control.length).toBe(200);
+    expect(capped.length).toBeGreaterThan(70);
+    expect(control.length).toBeGreaterThan(70);
+    expect(capped.every((g) => g.decision.effort === 'high')).toBe(true);
+    expect(control.every((g) => g.decision.effort === 'xhigh' && g.cap!.to === 'xhigh')).toBe(true);
+    expect(abHalf(keys[5]!)).toBe(abHalf(keys[5]!));
   });
 });

@@ -16,10 +16,11 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     subagentTimeoutMs: 8000,
   },
   models: { standard: 'claude-sonnet-5-5', strong: 'claude-opus-5-5', light: 'claude-haiku-5-5' },
-  fable: { enabled: false, model: 'claude-fable-5-2', maxEffort: 'max' },
+  fable: { enabled: false, advisor: false, model: 'claude-fable-5-2', maxEffort: 'max', helpers: 'routed' },
   router: {
     mainModel: true,
     mainDowngrade: false,
+    mainUpgradeRiskyOnly: false,
     mainEffort: true,
     subagents: true,
     respectExplicitModel: true,
@@ -32,6 +33,9 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     lightBelow: 0.25,
     lightMaxSteps: 80,
     roles: 'shadow',
+    // A comparison first: nobody has measured what `high` instead of `xhigh` costs a worker's result.
+    subagentEffortCap: 'ab',
+    subagentMaxEffort: 'high',
     roleAt: 0.5,
     roleBriefOk: 0.5,
     rolePStrongMax: 0.9,
@@ -68,8 +72,18 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     delegationGuide: true,
     brief: 'shadow',
     briefWeakAt: 0.35,
-    tooBigAt: 0.6,
+    // 0.95, not 0.6: over 20 October – 19 November, 88% of the tasks at or above it ran past 150 steps
+    // (22 of 25); at 0.6 only 35% did (108 of 311), and a refusal there would mostly be wrong.
+    tooBigAt: 0.95,
     bigSteps: 150,
+    // 22% of subagents ran past 200 tool calls (9–23 November), against ~100 the guide asks for.
+    splitAt: 150,
+    // Three times splitAt: the second split note has had its chance by then.
+    hardStopAt: 450,
+    soloEditsAt: 20,
+    // The owner wants a run above 6 agents agreed in the plan, and never more than 30 at once.
+    warnAt: 6,
+    max: 30,
   },
   compaction: {
     enabled: true,
@@ -104,6 +118,10 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     suggestAt: 0.8,
     // Off: nobody asked for it (and compaction after a pause is off by default, compaction.onReturn); on 2026-10-06 none of the hints was taken.
     suggestColdAtTokens: 0,
+    // On: the owner asked for it (2026-11-23). Only after a pause (cache cold), so the clear costs nothing.
+    autoFresh: true,
+    autoFreshAtTokens: 150_000,
+    autoFreshAt: 0.85,
     keepDays: 30,
   },
   trim: {
@@ -187,9 +205,23 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     keep: [],
     idleDays: 14,
     minChars: 800,
+    mcpOnDemand: true,
+    // The memory, the process manager and the corporations serve every task; the host app's own
+    // servers are listed too in case it raises them as configured ones.
+    // mcp-recipes runs tested chains of calls on the other servers, so it stays in every chat too.
+    mcpPinned: ['mnema-memory', 'my-simple-shell', 'corpags', 'mcp-recipes', 'ccd_*', 'Claude_Browser', 'terminal', 'scheduled-tasks', 'mcp-registry', 'visualize'],
+    mcpNotes: {},
+    mcpRecipes: '~/Documents/mcp-recipes/servers/catalog.json',
   },
   ui: { port: 4777, language: 'auto', showStatus: true, nodePath: 'node', terminal: 'Terminal' },
+  corp: { enabled: false, url: 'http://127.0.0.1:8784', depth: 'light', timeoutMs: 20_000, maxChars: 12_000, spend: true },
   codex: { enabled: false },
+  contractors: { pipeline: false, executors: 'providers', noteAtEdits: 3, ladder: false, recheckAfterCoders: 2 },
+  claimCheck: { enabled: true },
+  loops: { enabled: true, escalate: true, repeatAt: 3, testsAt: 2, window: 8, cycleAt: 4, cooldown: 5 },
+  editLint: { enabled: true, timeoutMs: 15_000, maxLines: 20 },
+  inject: { maxChars: 0 },
+  bench: { hideServers: [] },
 };
 
 type Json = Record<string, unknown>;
@@ -270,6 +302,13 @@ export function resolveConfig(raw: unknown): GovernorConfig {
   const me = isObject(c.memory) ? c.memory : {};
   const tl = isObject(c.tools) ? c.tools : {};
   const codex = isObject(c.codex) ? c.codex : {};
+  const ct = isObject(c.contractors) ? c.contractors : {};
+  const cc = isObject(c.claimCheck) ? c.claimCheck : {};
+  const corp = isObject(c.corp) ? c.corp : {};
+  const lp = isObject(c.loops) ? c.loops : {};
+  const el = isObject(c.editLint) ? c.editLint : {};
+  const inj = isObject(c.inject) ? c.inject : {};
+  const bench = isObject(c.bench) ? c.bench : {};
   const minEffort = effort(r.minEffort, d.router.minEffort);
   let maxEffort = effort(r.maxEffort, d.router.maxEffort);
   if (EFFORTS.indexOf(maxEffort) < EFFORTS.indexOf(minEffort)) maxEffort = minEffort;
@@ -294,10 +333,11 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       // Haiku 4.5 named in an older config: Haiku 5.5 replaces it (cheaper, effort levels, 1M window).
       light: /haiku-4|3(-5)?-haiku/i.test(str(models.light, d.models.light)) ? d.models.light : str(models.light, d.models.light),
     },
-    fable: { enabled: bool(fable.enabled, d.fable.enabled), model: str(fable.model, d.fable.model), maxEffort: effort(fable.maxEffort, d.fable.maxEffort) },
+    fable: { enabled: bool(fable.enabled, d.fable.enabled), advisor: bool(fable.advisor, d.fable.advisor), model: str(fable.model, d.fable.model), maxEffort: effort(fable.maxEffort, d.fable.maxEffort), helpers: fable.helpers === 'fable' || fable.helpers === 'routed' ? fable.helpers : d.fable.helpers },
     router: {
       mainModel: bool(r.mainModel, d.router.mainModel),
       mainDowngrade: bool(r.mainDowngrade, d.router.mainDowngrade),
+      mainUpgradeRiskyOnly: bool(r.mainUpgradeRiskyOnly, d.router.mainUpgradeRiskyOnly),
       mainEffort: bool(r.mainEffort, d.router.mainEffort),
       subagents: bool(r.subagents, d.router.subagents),
       respectExplicitModel: bool(r.respectExplicitModel, d.router.respectExplicitModel),
@@ -309,6 +349,8 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       lightBelow: num(r.lightBelow, d.router.lightBelow, 0, 1),
       lightMaxSteps: num(r.lightMaxSteps, d.router.lightMaxSteps, 1, 500),
       roles: r.roles === 'shadow' || r.roles === 'off' || r.roles === 'on' ? r.roles : d.router.roles,
+      subagentEffortCap: r.subagentEffortCap === 'off' || r.subagentEffortCap === 'ab' || r.subagentEffortCap === 'on' ? r.subagentEffortCap : d.router.subagentEffortCap,
+      subagentMaxEffort: effort(r.subagentMaxEffort, d.router.subagentMaxEffort),
       roleAt: num(r.roleAt, d.router.roleAt, 0, 1),
       roleBriefOk: num(r.roleBriefOk, d.router.roleBriefOk, 0, 1),
       rolePStrongMax: num(r.rolePStrongMax, d.router.rolePStrongMax, 0, 1),
@@ -352,6 +394,11 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       briefWeakAt: num(a.briefWeakAt, d.agents.briefWeakAt, 0, 1),
       tooBigAt: num(a.tooBigAt, d.agents.tooBigAt, 0, 1),
       bigSteps: num(a.bigSteps, d.agents.bigSteps, 10, 2000),
+      splitAt: num(a.splitAt, d.agents.splitAt, 0, 5000),
+      hardStopAt: Math.round(num(a.hardStopAt, d.agents.hardStopAt, 0, 20_000)),
+      soloEditsAt: num(a.soloEditsAt, d.agents.soloEditsAt, 0, 1000),
+      warnAt: num(a.warnAt, d.agents.warnAt, 0, 1000),
+      max: num(a.max, d.agents.max, 0, 1000),
     },
     compaction: {
       enabled: bool(k.enabled, d.compaction.enabled),
@@ -392,6 +439,9 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       suggestAtTokens: num(h.suggestAtTokens, d.handoff.suggestAtTokens, 0, 2_000_000),
       suggestAt: num(h.suggestAt, d.handoff.suggestAt, 0, 1),
       suggestColdAtTokens: num(h.suggestColdAtTokens, d.handoff.suggestColdAtTokens, 0, 2_000_000),
+      autoFresh: bool(h.autoFresh, d.handoff.autoFresh),
+      autoFreshAtTokens: num(h.autoFreshAtTokens, d.handoff.autoFreshAtTokens, 20_000, 2_000_000),
+      autoFreshAt: num(h.autoFreshAt, d.handoff.autoFreshAt, 0.5, 1),
       keepDays: num(h.keepDays, d.handoff.keepDays, 1, 365),
     },
     trim: {
@@ -461,6 +511,13 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       keep: strings(tl.keep, d.tools.keep),
       idleDays: num(tl.idleDays, d.tools.idleDays, 1, 365),
       minChars: num(tl.minChars, d.tools.minChars, 0, 100_000),
+      mcpOnDemand: bool(tl.mcpOnDemand, d.tools.mcpOnDemand),
+      mcpPinned: strings(tl.mcpPinned, d.tools.mcpPinned),
+      mcpNotes: isObject(tl.mcpNotes)
+        ? Object.fromEntries(Object.entries(tl.mcpNotes).filter((kv): kv is [string, string] => typeof kv[1] === 'string' && kv[1].trim() !== ''))
+        : d.tools.mcpNotes,
+      // An empty string is a choice here (off), unlike `str`.
+      mcpRecipes: typeof tl.mcpRecipes === 'string' ? tl.mcpRecipes.trim() : d.tools.mcpRecipes,
     },
     ui: {
       terminal: 'Terminal',
@@ -469,22 +526,56 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       showStatus: bool(ui.showStatus, d.ui.showStatus),
       nodePath: str(ui.nodePath, d.ui.nodePath),
     },
+    corp: {
+      enabled: bool(corp.enabled, d.corp.enabled),
+      url: typeof corp.url === 'string' && /^https?:\/\/\S+$/.test(corp.url.trim()) ? corp.url.trim().replace(/\/+$/, '') : d.corp.url,
+      depth: corp.depth === 'deep' ? 'deep' : 'light',
+      timeoutMs: num(corp.timeoutMs, d.corp.timeoutMs, 500, 300_000),
+      maxChars: num(corp.maxChars, d.corp.maxChars, 500, 60_000),
+      spend: bool(corp.spend, d.corp.spend),
+    },
     codex: { enabled: bool(codex.enabled, d.codex.enabled) },
+    contractors: {
+      pipeline: bool(ct.pipeline, d.contractors.pipeline),
+      executors: ct.executors === 'claude' || ct.executors === 'providers' ? ct.executors : d.contractors.executors,
+      noteAtEdits: Math.round(num(ct.noteAtEdits, d.contractors.noteAtEdits, 0, 100)),
+      ladder: bool(ct.ladder, d.contractors.ladder),
+      recheckAfterCoders: Math.round(num(ct.recheckAfterCoders, d.contractors.recheckAfterCoders, 1, 10)),
+    },
+    claimCheck: { enabled: bool(cc.enabled, d.claimCheck.enabled) },
+    loops: {
+      enabled: bool(lp.enabled, d.loops.enabled),
+      escalate: bool(lp.escalate, d.loops.escalate),
+      repeatAt: Math.round(num(lp.repeatAt, d.loops.repeatAt, 2, 50)),
+      testsAt: Math.round(num(lp.testsAt, d.loops.testsAt, 2, 50)),
+      window: Math.round(num(lp.window, d.loops.window, 4, 100)),
+      cycleAt: Math.round(num(lp.cycleAt, d.loops.cycleAt, 2, 50)),
+      cooldown: Math.round(num(lp.cooldown, d.loops.cooldown, 0, 100)),
+    },
+    editLint: {
+      enabled: bool(el.enabled, d.editLint.enabled),
+      timeoutMs: num(el.timeoutMs, d.editLint.timeoutMs, 1000, 120_000),
+      maxLines: Math.round(num(el.maxLines, d.editLint.maxLines, 1, 200)),
+    },
+    inject: { maxChars: Math.round(num(inj.maxChars, d.inject.maxChars, 0, 200_000)) },
+    bench: { hideServers: strings(bench.hideServers, d.bench.hideServers).map((x) => x.trim()).filter((x) => x !== '') },
   };
 }
 
 /**
- * What `/jevg chat <arg>` says about Fable mode in this chat: `fable` (on, the settings' maximum
- * effort), `fable:<effort>` (on, with that maximum), `default` (off, as if the setting were off),
- * `auto` (the chat follows the settings again). Undefined for anything else.
+ * What `/jevg chat <arg>` says about Fable in this chat: `fable` (everything on Fable, the settings'
+ * maximum effort), `fable:<effort>` (the same with that maximum), `fable:call` (Fable on call: the
+ * advisor agent only), `default` (no Fable at all, as if both settings were off), `auto` (the chat
+ * follows the settings again). Undefined for anything else.
  */
 export function parseChatFable(arg: string): ChatFable | 'auto' | undefined {
   const a = arg.trim().toLowerCase();
   if (a === 'auto') return 'auto';
-  if (a === 'default') return { on: false };
+  if (a === 'default') return { on: false, advisor: false };
   const m = /^fable(?:\s*[:\s]\s*([a-z]+))?$/.exec(a);
   if (!m) return undefined;
   if (m[1] === undefined) return { on: true };
+  if (m[1] === 'call' || m[1] === 'advisor') return { on: false, advisor: true };
   return (EFFORTS as readonly string[]).includes(m[1]) ? { on: true, maxEffort: m[1] as Effort } : undefined;
 }
 
@@ -492,13 +583,24 @@ export function parseChatFable(arg: string): ChatFable | 'auto' | undefined {
 export function readChatFable(value: unknown): ChatFable | undefined {
   if (!isObject(value) || typeof value.on !== 'boolean') return undefined;
   const max = value.on && typeof value.maxEffort === 'string' && (EFFORTS as readonly string[]).includes(value.maxEffort) ? (value.maxEffort as Effort) : undefined;
-  return { on: value.on, ...(max ? { maxEffort: max } : {}) };
+  return { on: value.on, ...(max ? { maxEffort: max } : {}), ...(!value.on && value.advisor === true ? { advisor: true } : {}) };
 }
 
-/** The settings as one chat sees them: its own Fable choice, when it made one, replaces the file's. */
+/**
+ * The settings as one chat sees them: its own Fable choice, when it made one, replaces the file's.
+ * A chat's "off" (`default`, or a choice stored before Fable on call existed) is off for both.
+ */
 export function withChatFable(config: GovernorConfig, chat: ChatFable | undefined): GovernorConfig {
   if (!chat) return config;
-  return { ...config, fable: { ...config.fable, enabled: chat.on, ...(chat.on && chat.maxEffort ? { maxEffort: chat.maxEffort } : {}) } };
+  return {
+    ...config,
+    fable: {
+      ...config.fable,
+      enabled: chat.on,
+      advisor: chat.on ? config.fable.advisor : chat.advisor === true,
+      ...(chat.on && chat.maxEffort ? { maxEffort: chat.maxEffort } : {}),
+    },
+  };
 }
 
 /** `cwd` is `path` or inside it (`~` expanded). */

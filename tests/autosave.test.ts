@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extractPrompt, parseCandidates, realTurn, similar, turnKey } from '../hooks/lib/autosave.ts';
+import { EXTRACT_SYSTEM, extractPrompt, parseCandidates, realTurn, SHOWN_FACTS, similar, turnKey } from '../hooks/lib/autosave.ts';
 import { redact } from '../hooks/lib/redact.ts';
 
 const clean = (t: string): string => redact(t).text;
@@ -11,7 +11,10 @@ describe('autosave: reading the model answer', () => {
 
   it('keeps a valid durable fact with its type and scope', () => {
     const out = parseCandidates(`{"facts":[{"text":"${GOOD}","type":"gotcha","scope":"personal","importance":"high"}]}`, known, 3, clean);
-    expect(out).toEqual([{ text: GOOD, type: 'gotcha', scope: 'personal', importance: 'high' }]);
+    // A trap is about a codebase: it goes to the project whatever layer the model named.
+    expect(out).toEqual([{ text: GOOD, type: 'gotcha', scope: 'project', importance: 'high' }]);
+    const mine = parseCandidates(`{"facts":[{"text":"${GOOD}","type":"preference","scope":"personal"}]}`, known, 3, clean);
+    expect(mine).toEqual([{ text: GOOD, type: 'preference', scope: 'personal', importance: 'normal' }]);
   });
 
   it('takes the JSON out of a reply wrapped in prose or a code fence', () => {
@@ -44,6 +47,29 @@ describe('autosave: reading the model answer', () => {
     expect(out).toHaveLength(2);
     expect(out[0]!.type).toBe('context');
     expect(out[0]!.scope).toBe('project');
+  });
+
+  it('a different fact on a stored fact\'s topic is kept: only a near repeat is dropped locally', () => {
+    const stored = [{ id: 'g1', text: 'Downloads of receipts in the billing service come from the S3 bucket billing-docs through a presigned URL valid for one hour.', scope: 'project' }];
+    // Most of its words are in the stored fact, and yet it says something else.
+    const other = 'Uploads of invoices in the billing service go to the S3 bucket billing-docs through a presigned URL.';
+    expect(parseCandidates(JSON.stringify({ facts: [{ text: other }] }), stored, 3, clean).map((c) => c.text)).toEqual([other]);
+    const repeat = 'Downloads of receipts in the billing service come from the S3 bucket billing-docs through a presigned URL.';
+    expect(parseCandidates(JSON.stringify({ facts: [{ text: repeat }] }), stored, 3, clean)).toEqual([]);
+  });
+
+  it('replaces only a fact among those shown to the model', () => {
+    const many = Array.from({ length: SHOWN_FACTS + 5 }, (_, i) => ({ id: `s${i}`, text: `Stored fact number ${i} about the module m${i}.`, scope: 'project' }));
+    const reply = (id: string) => JSON.stringify({ facts: [{ text: GOOD, replaces: id }] });
+    expect(parseCandidates(reply(`s${SHOWN_FACTS - 1}`), many, 3, clean)[0]?.replaces).toBe(`s${SHOWN_FACTS - 1}`);
+    expect(parseCandidates(reply(`s${SHOWN_FACTS}`), many, 3, clean)[0]?.replaces).toBeUndefined();
+    expect(extractPrompt({ project: 'app', turns: [], known: many, maxFacts: 3, clean }).prompt).not.toContain(`(id s${SHOWN_FACTS})`);
+  });
+
+  it('tells the model to keep one fact per topic and to bring the note to the end state', () => {
+    expect(EXTRACT_SYSTEM).toContain('Never leave two facts on one topic');
+    expect(EXTRACT_SYSTEM).toContain('"replaces" set to that stored fact\'s id');
+    expect(EXTRACT_SYSTEM).toContain('describes the state at the END');
   });
 
   it('similar() compares by shared words', () => {
@@ -85,6 +111,16 @@ describe('autosave: the prompt', () => {
     expect(built.used.length).toBeGreaterThanOrEqual(1);
     expect(built.used.length).toBeLessThan(4);
     expect(built.used[0]!.n).toBe(1);
+  });
+
+  it('says which turn is read again because it went on', () => {
+    const t = turn(1, 'добавь перевод и проверь в браузере');
+    const next = turn(2, 'теперь добавь кнопку повторного воспроизведения');
+    const prompt = extractPrompt({ ...base, turns: [t, next], session: 'Two agents run.', again: turnKey(t) }).prompt;
+    expect(prompt).toContain('was read before, at an earlier point');
+    expect(prompt).toContain('--- turn 1 (read before)');
+    expect(prompt).toContain('--- turn 2\n');
+    expect(extractPrompt({ ...base, turns: [t], session: 'Two agents run.' }).prompt).not.toContain('was read before');
   });
 
   it('carries Claude Code summary of the earlier part once', () => {

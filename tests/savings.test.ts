@@ -68,7 +68,7 @@ describe('computeSavings', () => {
     const r = computeSavings([tools, usage(2, 'claude-sonnet-5-5', { steps: 4 }), cut, usage(5, 'claude-sonnet-5-5', { steps: 6 }), sub]);
     const ev = r.events.find((e) => e.source === 'tools')!;
     expect(ev).toMatchObject({ tokens: 10_000, laterRequests: 2 + 6, deferred: 2, estimate: false });
-    expect(ev.amount).toBeCloseTo((10_000 * (8 * 0.2 + 4)) / 1e6);
+    expect(ev.amount).toBeCloseTo((10_000 * (8 * 0.1 + 4)) / 1e6);
     // Its tokens are not removed from the context: they never entered it.
     expect(r.totals.tokensRemoved).toBe(0);
   });
@@ -192,7 +192,7 @@ describe('computeSavings', () => {
     expect(r.totals.exact).toBe(0);
     expect(r.totals.turns).toBe(1);
     const c = r.totals.cost;
-    expect(c.cacheRead).toBeCloseTo((200_000 * 0.2) / 1e6);
+    expect(c.cacheRead).toBeCloseTo((200_000 * 0.1) / 1e6);
     expect(c.output).toBeCloseTo((5_000 * 10) / 1e6);
     expect(c.input + c.output + c.cacheRead + c.cacheWrite).toBeCloseTo(r.totals.actual);
   });

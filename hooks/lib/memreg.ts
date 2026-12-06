@@ -109,6 +109,26 @@ export function noteProject(reg: MemRegistry, seen: { id: string; root: string; 
 }
 
 /**
+ * A folder the desktop app parks a new chat in until its project is chosen
+ * (`~/.claude/spares/spare-XXXXXX`): not a project, and gone once the chat has moved.
+ */
+export function isSpareRoot(root: string): boolean {
+  return /\/\.claude\/spares\/[^/]+\/?$/.test(root);
+}
+
+/**
+ * Drops the entries that were only ever a spare folder (written before 0.3.19 read the chat's real
+ * folder) and what the others say about them. One that took other memories in is kept.
+ */
+export function dropSpares(reg: MemRegistry): boolean {
+  const gone = reg.projects.filter((p) => p.roots.length > 0 && p.roots.every(isSpareRoot) && p.aliases.length === 0).map((p) => p.id);
+  if (gone.length === 0) return false;
+  reg.projects = reg.projects.filter((p) => !gone.includes(p.id));
+  for (const p of reg.projects) p.related = p.related.filter((id) => !gone.includes(id));
+  return true;
+}
+
+/**
  * The memories the service holds, made known to the registry. A local memory (`repo.local.<name>-…`)
  * whose folder is unknown and whose name is that of exactly one project with a remote is the same
  * project from before it had the remote: it becomes that project's alias.

@@ -351,6 +351,30 @@ function lightLine(subagents, movedUp, subRuns, mode) {
   ].join('');
 }
 
+/**
+ * The effort ceiling for subagents (`router.subagentEffortCap`): the lowered ones against the
+ * comparison's control group, by what their transcripts cost. Escalations after tool errors are
+ * the only outcome the ledger knows; whether the result was as good is for the person to judge.
+ */
+function effortCapLine(subagents, usage, subRuns, mode) {
+  const marked = subagents.filter((e) => e.effortCap);
+  const head = `Потолок effort субагентов (${mode ?? '—'})`;
+  if (marked.length === 0) return `${head}: задач выше потолка пока не было (нужна сессия на версии мода с router.subagentEffortCap).`;
+  const escalated = new Set(usage.filter((e) => (e.escalated ?? 0) > 0 && e.agentId).map((e) => e.agentId));
+  const side = (group, name) => {
+    const es = marked.filter((e) => e.effortCap.group === group);
+    const ids = es.map((e) => e.agentId).filter(Boolean);
+    const runs = subRuns.filter((r) => r.steps.length > 0 && ids.some((id) => r.id.endsWith(id)));
+    if (runs.length === 0) return `${name} ${es.length} (транскриптов нет)`;
+    const costs = runs.map((r) => r.steps.reduce((a, st) => a + stepCost(st, true), 0));
+    const output = runs.reduce((a, r) => a + r.steps.reduce((x, st) => x + (st.output ?? 0), 0), 0);
+    const steps = runs.map((r) => r.steps.length);
+    const perStep = Math.round(output / Math.max(1, steps.reduce((a, n) => a + n, 0)));
+    return `${name} ${es.length}: медиана ${usd(median(costs))} и ${Math.round(median(steps))} шагов на агента, вывод ${perStep} токенов на шаг, эскалаций после ошибок ${count(ids, (id) => escalated.has(id))}`;
+  };
+  return `${head}: ${side('capped', 'снижено')}; ${side('control', 'контроль')}. Сравнивать стоит от ~30 агентов в каждой группе.`;
+}
+
 function windowLine(windows, compacts) {
   if (windows.length === 0) return 'Окно автосжатия: записей нет (мод до 0.2.6 или окно выключено).';
   const mod = windows.filter((e) => e.autoWindow?.by === 'mod');
@@ -547,6 +571,7 @@ async function main() {
       `Смен модели: ${switches.length}, из них на тёплом кэше: ${warm.length}; ваших /model и смен effort (override): ${overrides.length}; эскалаций после ошибок инструментов: ${escalated.length}.`,
       `Субагентов: ${subagents.length} в журнале из ${subRuns.length} в транскриптах (${[...group(subagents, (e) => familyName(e.model))].map(([m, xs]) => `${m} ${xs.length}`).join(', ') || '—'}).`,
       lightLine(subagents, by('light-up'), subRuns, config.router.lightSubagents),
+      effortCapLine(subagents, usage, subRuns, config.router.subagentEffortCap),
       ...overrides.slice(-5).map((e) => `- override: ${(e.reasons ?? []).join('; ')} · «${e.text ?? ''}»`),
     ]),
   );

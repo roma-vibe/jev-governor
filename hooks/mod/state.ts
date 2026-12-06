@@ -7,15 +7,21 @@
 import { callLabel, prunedCalls, rerunKey, type PrunedCall } from '../lib/archive.ts';
 import type { BriefSignals, BriefVerdict, RoleChange } from '../lib/brief.ts';
 import type { Pressure } from '../lib/budget.ts';
+import type { CheckTrack } from '../lib/advisor.ts';
 import type { CapsuleMeta } from '../lib/capsule.ts';
 import { collectToolCalls } from '../lib/compaction/state.ts';
 import type { CallDecision, Message } from '../lib/compaction/types.ts';
+import { isCorpServer } from '../lib/corpoff.ts';
+import { executorsOf } from '../lib/executors.ts';
 import { DEFAULT_CONFIG, isExcluded, isShadow, withChatFable } from '../lib/config.ts';
 import type { Lang } from '../lib/lang.ts';
 import { displayModel } from '../lib/providers.ts';
-import { DEFAULT_TURN, type Decision, type Signals, type TurnProfile } from '../lib/router.ts';
+import { DEFAULT_TURN, type Decision, type EffortCap, type Signals, type TurnProfile } from '../lib/router.ts';
+import type { McpCatalog } from '../lib/mcp.ts';
+import type { ReadMark } from '../lib/readmark.ts';
+import { freshRequests } from '../lib/request.ts';
 import type { ToolUse } from '../lib/tools.ts';
-import type { AgentRecord, ChatFable, Effort, GovernorConfig, LedgerEntry, SkillRecord, Tier } from '../lib/types.ts';
+import type { AgentRecord, ChatExecutors, ChatFable, Effort, Executors, GovernorConfig, LedgerEntry, SkillRecord, Tier } from '../lib/types.ts';
 
 export type Route = {
   /** The model id the main loop last sent. */
@@ -38,7 +44,7 @@ export type Route = {
   turnsOnModel?: number;
 };
 
-export type Rate = { fiveHour?: number; sevenDay?: number };
+export type Rate = { fiveHour?: number; sevenDay?: number; /** Any other window the engine reports, by its name: percent used. */ other?: Record<string, number> };
 
 export type MainOutcome = {
   decision: Decision;
@@ -80,6 +86,11 @@ export type TurnState = {
   escalated?: number;
   /** Its first request wrote the whole context to the cache (model switch, cold cache, after a compaction). */
   rewroteCache?: boolean;
+  /** Model ladder: the router kept this hard turn on its model; the hint goes after the first tool result. */
+  ladderPending?: boolean;
+  /** Fable on call: the advisor was asked in this turn; the turn's note was considered (once). */
+  advised?: boolean;
+  nudgeChecked?: boolean;
 };
 
 export type SubState = {
@@ -117,6 +128,22 @@ export const S = {
    */
   toolDefer: new Map<string, { defer: boolean; chars: number }>(),
   toolDeferLogged: false,
+  /**
+   * MCP servers on demand (lib/mcp.ts), for this process: the engine's connects held back, the ones
+   * let through, the ones the model connected, and the catalog (store `mcp-catalog`, all chats).
+   */
+  mcp: {
+    held: new Set<string>(),
+    passed: new Set<string>(),
+    connected: new Set<string>(),
+    /** Host servers held by taking their tools out of the pool, and every server `tool.list` showed. */
+    hostHeld: new Set<string>(),
+    known: new Set<string>(),
+    /** Instructions taken out of the prompt for a held host server, handed over when it is connected. */
+    instructions: new Map<string, string>(),
+    catalog: undefined as McpCatalog | undefined,
+    logged: false,
+  },
   cfg: DEFAULT_CONFIG as GovernorConfig,
   cfgMtime: -1,
   /** The config file as read, before `pathOverrides` for this session's folder were merged in. */
@@ -133,7 +160,8 @@ export const S = {
   route: { freeSwitch: true } as Route,
   /**
    * Per chat, kept in the store: `off` — the mod does nothing here; `idle` — compact after a pause
-   * here; `fable` — this chat's own Fable mode, over the settings (absent: the chat follows them).
+   * here; `fable` — this chat's own Fable mode, over the settings (absent: the chat follows them);
+   * `corpOff` — the owner's corporations (Corpags) are left out of this chat entirely.
    */
   chat: { off: false, idle: false } as ChatState,
   /** The settings' own `fable` block: `cfg.fable` is this with the chat's choice over it. */
@@ -144,6 +172,11 @@ export const S = {
   /** What each running turn's steps cost so far (`stepKey` → model → totals); see turnUsageParts. */
   stepUsage: new Map<string, Map<string, StepTotals>>(),
   subs: new Map<string, SubState>(),
+  /** Subagents spawned without a plan (no fork): Fable mode leaves their model alone with routed helpers. */
+  helpers: new Set<string>(),
+  /** The agent limit (lib/agentlive.ts): Agent calls under way (tool_use_id → the agent once started), and agents seen start and not end (id → when). */
+  agentCalls: new Map<string, string | undefined>(),
+  agentsLive: new Map<string, number>(),
   agents: new Map<string, AgentRecord>(),
   skills: new Map<string, SkillRecord>(),
   registrySig: '',
@@ -187,6 +220,17 @@ export const S = {
   clearing: undefined as { id: string; from: string } | undefined,
   /** Prompts the person typed while `/jevg fresh` was under way: they go in after it. */
   held: [] as string[],
+  /** Auto fresh: building its capsule now; when the last one started; `/clear` failed once (stop trying). */
+  autoFreshing: false,
+  autoFreshAt: undefined as number | undefined,
+  autoFreshBroken: false,
+  /**
+   * Fable on call: the checks that failed lately (by `checkSignature`), when the advisor was last
+   * asked, and the main turn that last got the turn's note.
+   */
+  checks: new Map<string, CheckTrack>(),
+  advisedAt: 0,
+  nudgedTurn: -Infinity,
   /** Main turns so far, and the one that last showed the new-topic hint. */
   mainTurns: 0,
   hintTurn: -Infinity,
@@ -194,6 +238,17 @@ export const S = {
   initializing: undefined as Promise<void> | undefined,
   /** Jev requests that failed in a row (`jev ✕` in the status line from JEV_FAILS_SHOWN). */
   jevFailures: 0,
+  /**
+   * The spend sync to Corpags (`corp.spend`), per process: when the last run started, when the one
+   * under way started (0: none), and whether a failure went to the ledger (once).
+   */
+  spendSync: { at: 0, runningSince: 0, logged: false },
+  /**
+   * Corpags requests (lib/request.ts): each session's current one (the last consult's) and the one
+   * each subagent was spawned under. Not cleared with the conversation: a subagent spawned before a
+   * /clear still counts for its request.
+   */
+  requests: freshRequests(),
   /** The conversation ended (`/clear`, a resume) and the process goes on under another session id. */
   sessionEnded: false,
   /**
@@ -220,6 +275,8 @@ export const S = {
     lastError: undefined as string | undefined,
     /** Saving from the dialog: one at a time; turns finished since the last reading; when the last one ended. */
     saving: false,
+    /** A turns or quiet-stretch reading was skipped while one ran: the quiet-stretch one is set again after it. */
+    missed: false,
     turnsSince: 0,
     lastTurnAt: 0,
     saveFailUntil: 0,
@@ -227,6 +284,8 @@ export const S = {
     /** Turns already read for facts (keys, newest last), and the summary text already read; saved beside the chat's outputs. */
     readKeys: [] as string[],
     readSummary: '',
+    /** The last turn read and what it said then: a turn that went on since is read again (lib/readmark.ts). */
+    readLast: undefined as ReadMark | undefined,
     readLoaded: false,
     /** The session the fields above belong to (a /clear or resume in the same process starts afresh). */
     readFor: '',
@@ -265,7 +324,7 @@ export function basename(path: string): string {
 }
 
 /** Whether the mod works in this chat: enabled in the config and not switched off for the chat (`/jevg chat off`). */
-export type ChatState = { off: boolean; idle: boolean; fable?: ChatFable };
+export type ChatState = { off: boolean; idle: boolean; fable?: ChatFable; executors?: ChatExecutors; corpOff?: true };
 
 /** The memories a session works with: the person's, and the project's when its folder has one. */
 export type MemoryScope = { personal: string; root: string; project?: string; source?: 'file' | 'remote' | 'local' };
@@ -286,8 +345,20 @@ export function configForFile(): GovernorConfig {
   return { ...S.cfg, fable: S.fileFable };
 }
 
+/** Who plays the Corpags contractors in this chat (lib/executors.ts); the mod off here: the providers. */
+export function executors(): Executors {
+  return executorsOf(S.cfg, S.chat.executors);
+}
+
 export function active(): boolean {
   return S.cfg.enabled && !S.chat.off;
+}
+
+/** Corpags left out of this chat (`/jevg corp off`): no brief, no tools, no instructions, for the chat's subagents too. */
+export function corpOff(): boolean {
+  // A benchmark's control arm hides Corpags with the mod off too (`bench.hideServers`).
+  if (S.cfg.bench.hideServers.some((server) => isCorpServer(server))) return true;
+  return active() && S.chat.corpOff === true;
 }
 
 /** Compaction after a pause: the setting, or switched on for this chat (`/jevg idle on`). */
@@ -490,6 +561,8 @@ export type SpawnPlan = {
   deny?: string;
   /** The Agent call named its model and router.respectExplicitModel keeps it. */
   explicit?: boolean;
+  /** The effort was above the subagents' ceiling: lowered, or left as the comparison's control. */
+  effortCap?: EffortCap;
 };
 
 /** What identifies a spawn's task in its subagent's first message. */

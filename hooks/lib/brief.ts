@@ -10,6 +10,7 @@
 import { choice, noul, score, type JevAnswer, type JevQuestions } from './jev.ts';
 import type { Decision } from './router.ts';
 import { EFFORTS, type GovernorConfig } from './types.ts';
+import { PARALLEL_RECIPE } from './parallel.ts';
 
 /**
  * Added to the Agent tool's description (once per session, cached with the tool list): the
@@ -23,7 +24,9 @@ Writing the prompt (jev-governor): the subagent starts with nothing but this pro
 - What it cannot guess: decisions already made, interfaces to match, the commands that build and test.
 - Done when: a check it can run, and the result to expect.
 - Report: what to return (changed files, results, open questions), short.
-Prefer several narrow subagents (a few files each, ~100 steps) over one that builds a whole feature, each with its own brief. A complete brief lets a smaller model do the work; a vague one does not.`;
+Prefer several narrow subagents (a few files each, ~100 steps) over one that builds a whole feature, each with its own brief. A complete brief lets a smaller model do the work; a vague one does not.
+
+${PARALLEL_RECIPE}`;
 
 /** Appended to a worker's task: stay narrow, keep files small, read ranges. */
 export function scopeNote(fileLines: number): string {

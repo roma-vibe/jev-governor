@@ -322,7 +322,7 @@ const visibleEvents = computed(() => filtered.value.slice(0, shown.value));
         <div class="mt-3 space-y-2 text-sm leading-relaxed text-zinc-700 dark:text-zinc-300">
           <p>
             {{
-              t('This is the API dollar equivalent at Anthropic’s list prices: Opus 5.5 is $4 / $20 per million input and output tokens, Sonnet 5.5 is $2 / $10, cache read is $0.20, cache write is 1.25× (5 minutes) or 2× (1 hour) of the input price. Subscription limits are used up in proportion to the same tokens, so dollars also show the limit savings well.')
+              t('This is the API dollar equivalent at Anthropic’s list prices: Opus 5.5 is $4 / $20 per million input and output tokens, Sonnet 5.5 is $2 / $10, cache read is $0.20 ($0.10 on Sonnet), cache write is 1.25× (5 minutes) or 2× (1 hour) of the input price. Subscription limits are used up in proportion to the same tokens, so dollars also show the limit savings well.')
             }}
           </p>
           <p>

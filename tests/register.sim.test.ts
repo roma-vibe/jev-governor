@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 
 import { resolveConfig } from '../hooks/lib/config.ts';
 import { MOD_VERSION } from '../hooks/lib/version.ts';
+import { S } from '../hooks/mod/state.ts';
 import { register } from '../hooks/register.ts';
 
 type Handler = (...args: any[]) => any;
@@ -63,10 +64,32 @@ const submitted: { text: string; asUser?: boolean }[] = [];
 const commandsRun: string[] = [];
 /** Calls to the memory MCP server, and how it answers. */
 const mcpCalls: { server: string; tool: string; args?: Record<string, unknown> }[] = [];
+/** Servers the mod connected on demand (`$.mcp.connect`), and the tools it registered. */
+const mcpConnects: string[] = [];
+const registeredTools: { name: string; isDeferred?: boolean }[] = [];
+/** Agents the mod registered (`$.agent.register`), by name. */
+const registeredAgents = new Map<string, { name: string; model?: string; effort?: string; tools?: readonly string[] }>();
 let mcpReply: (tool: string, args?: Record<string, unknown>) => Promise<{ content: { type: string; text: string }[]; isError: boolean; structuredContent?: unknown }> = async () => ({
   content: [{ type: 'text', text: 'Cannot reach the memory service at http://127.0.0.1:8787: connection refused' }],
   isError: true,
 });
+/** Consults sent to the corporations' service (Corpags). */
+const corpCalls: any[] = [];
+/** Claude's limit windows sent to the same service. */
+const limitCalls: any[] = [];
+/** Spend rows sent to the same service (`corp.spend`): one body `{ items }` per batch. */
+const spendCalls: any[] = [];
+/** The spend endpoint refuses every batch as invalid (HTTP 400, Corpags' `bad_request`). */
+let spendRefuse = false;
+/** Corpags' answer to a stored spend batch. */
+let spendAnswer = '{"ok":true,"stored":1,"droppedSlices":0,"dropped":[]}';
+/** The plan windows the session reports (`$.session.usage().rateLimits`). */
+let simRateLimits: { kind: string; percentUsed: number; resetsAt?: string }[] = [];
+/** The cached answers the mod asked the engine to read again (`$.ui.invalidate`). */
+const invalidations: string[] = [];
+let corpUp = true;
+/** The `requestId` the fake consult answers with. */
+let corpRequest = '9f8e5f6a-7b8c-4d9e-bf0a-2b3c4d5e6f7a';
 const processRuns: string[][] = [];
 /** The memory service (Mnema) the mod speaks to over HTTP: its facts by memory id, and the requests it got. */
 type FakeFact = { id: string; text: string; kind: string; tags: string[]; status: string; pinned: boolean; importance: { level: string }; createdAt: string; updatedAt: string };
@@ -76,9 +99,9 @@ let mnemaUp = true;
 /** The port the service listens on; a request to another local port finds nobody. */
 let mnemaPort = 8787;
 let mnemaSeq = 0;
-function addFact(memory: string, text: string, tags: string[], more: { importance?: string; updatedAt?: string; kind?: string } = {}): FakeFact {
+function addFact(memory: string, text: string, tags: string[], more: { importance?: string; updatedAt?: string; kind?: string; pinned?: boolean } = {}): FakeFact {
   const at = more.updatedAt ?? `2026-11-0${1 + (mnemaSeq % 8)}T12:00:0${mnemaSeq % 10}Z`;
-  const fact: FakeFact = { id: `f${++mnemaSeq}`, text, kind: more.kind ?? 'project', tags, status: 'active', pinned: false, importance: { level: more.importance ?? 'normal' }, createdAt: at, updatedAt: at };
+  const fact: FakeFact = { id: `f${++mnemaSeq}`, text, kind: more.kind ?? 'project', tags, status: 'active', pinned: more.pinned === true, importance: { level: more.importance ?? 'normal' }, createdAt: at, updatedAt: at };
   mnemaFacts.set(memory, [...(mnemaFacts.get(memory) ?? []), fact]);
   return fact;
 }
@@ -127,6 +150,8 @@ let contextTokens = 412_000;
 let jevTier: 'strong' | 'standard' = 'strong';
 /** Routing: the effort score Jev gives. */
 let jevEffortScore = 2;
+/** Routing: how risky Jev reads the task. */
+let jevRisky = 0.1;
 /** Briefs: how Jev reads the task (complete? too big? expected steps level, the role it sees). */
 const jevBrief: { complete: number; tooBig: number; steps: number; role?: 'plan_review' | 'implement' | 'docs_tests'; roleP: number } = { complete: 0.1, tooBig: 0.1, steps: 2, roleP: 0.9 };
 /** Specialists: the one Jev picks when it is offered (else none). */
@@ -140,10 +165,15 @@ let draftReply: string | undefined;
 let merges = 0;
 let mergeReply = '{"agents": [], "skills": []}';
 let extractReply = '{"facts":[]}';
+/** The session's agents as `$.agent.list()` reports them. */
+let agentList: { id: string; status: string; description: string; type: string }[] = [];
+let agentListDown = false;
 let criticReply = '{"keep":[0]}';
 /** Memory: how sure Jev is that a candidate fact is worth keeping, and that a task needs a related project. */
 let jevKeep = 0.9;
 let jevRel = 0.1;
+/** Auto fresh: how sure Jev is that a message starts a new task. */
+let jevNewTopic = 0.1;
 const timerMs = new WeakMap<() => void, number>();
 const extractCalls: { system?: string; prompt?: string; model?: string }[] = [];
 /** Compaction: drop whole calls too, not only their outputs. */
@@ -153,6 +183,8 @@ let clearWorks = true;
 let sessionModel = 'claude-opus-5-5';
 /** The shell's current folder; the project root stays /work/app. */
 let shellCwd = '/work/app';
+/** The session's project root: the desktop app starts a chat in a spare folder and moves it later. */
+let sessionRoot = '/work/app';
 
 function jevReply(body: string): string {
   const { questions } = JSON.parse(body) as { questions: Record<string, { type: string; criteria?: Record<string, string> }> };
@@ -164,6 +196,7 @@ function jevReply(body: string): string {
         jevTier === 'strong'
           ? { choice: 'strong', confidence: 0.6, probabilities: { strong: 0.6, standard: 0.4 } }
           : { choice: 'standard', confidence: 0.95, probabilities: { strong: 0.05, standard: 0.95 } };
+    else if (name === 'risky') answers[name] = { noul: jevRisky };
     else if (name === 'brief_complete') answers[name] = { noul: jevBrief.complete };
     else if (name === 'too_big') answers[name] = { noul: jevBrief.tooBig };
     else if (name === 'steps') answers[name] = { score: jevBrief.steps, confidence: 0.9, probabilities: { [String(jevBrief.steps)]: 1 } };
@@ -180,6 +213,7 @@ function jevReply(body: string): string {
     // Memory: the check of a candidate fact, and whether a task needs a related project.
     else if (name.startsWith('fact_')) answers[name] = { noul: jevKeep };
     else if (name.startsWith('rel_')) answers[name] = { noul: jevRel };
+    else if (name === 'new_topic') answers[name] = { noul: jevNewTopic };
     else answers[name] = { noul: 0.1 };
   }
   return JSON.stringify({ answers, usage: { cost: 0.0001 } });
@@ -214,6 +248,16 @@ const $ = {
       mcpCalls.push({ server, tool, args });
       return mcpReply(tool, args);
     },
+    connect: async (server: string) => {
+      mcpConnects.push(server);
+      return server.toLowerCase().includes('locked') ? { isConnected: false, reason: 'auth', message: 'needs sign-in' } : { isConnected: true, server };
+    },
+  },
+  tool: {
+    register: async (spec: { name: string; isDeferred?: boolean }) => {
+      registeredTools.push(spec);
+      return { tool: `mcp__jev-governor__${spec.name}` };
+    },
   },
   process: {
     run: async (argv: string[], init?: { stdin?: string }) => {
@@ -224,6 +268,22 @@ const $ = {
   },
   http: {
     fetch: async (url: string, init: { body: string; method?: string; headers?: Record<string, string> }) => {
+      if (url === 'http://127.0.0.1:9911/api/corp/limits/claude') {
+        limitCalls.push(JSON.parse(init.body));
+        if (!corpUp) throw new Error('fetch failed: connect ECONNREFUSED 127.0.0.1');
+        return { status: 200, ok: true, text: '{"ok":true}' };
+      }
+      if (url === 'http://127.0.0.1:9911/api/corp/spend') {
+        spendCalls.push(JSON.parse(init.body));
+        if (!corpUp) throw new Error('fetch failed: connect ECONNREFUSED 127.0.0.1');
+        if (spendRefuse) return { status: 400, ok: false, text: '{"error":{"code":"bad_request","message":"items[0].requests[0].requestId: not a uuid"}}' };
+        return { status: 200, ok: true, text: spendAnswer };
+      }
+      if (url.startsWith('http://127.0.0.1:9911/')) {
+        corpCalls.push(JSON.parse(init.body));
+        if (!corpUp) throw new Error('fetch failed: connect ECONNREFUSED 127.0.0.1');
+        return { status: 200, ok: true, text: JSON.stringify({ requestId: corpRequest, status: 'packet', text: `# Work packet ${corpRequest}\nAdvisor says hello.`, facts: [{ id: 'x' }] }) };
+      }
       if (url.startsWith('http://127.0.0.1:87')) return mnemaFake(url, init);
       bodies.push(init.body);
       if (jevDown) return { status: 503, ok: false, text: 'down' };
@@ -238,6 +298,7 @@ const $ = {
     log: (text: string) => void logs.push(text),
     toast: (text: string) => void logs.push(text),
     status: (text: string) => void statuses.push(text),
+    invalidate: (event: string) => void invalidations.push(event),
     copy: async () => ({ isCopied: false, reason: 'no-surface' }),
   },
   clock: {
@@ -256,7 +317,7 @@ const $ = {
   session: {
     id: async () => sessionId,
     cwd: async () => shellCwd,
-    root: async () => '/work/app',
+    root: async () => sessionRoot,
     model: async () => sessionModel,
     messages: async () => messages,
     turns: async () => sessionTurns,
@@ -274,7 +335,7 @@ const $ = {
             }
           : {}),
       },
-      rateLimits: [],
+      rateLimits: simRateLimits,
     }),
     compact: async () => ({ skip: 'test' }),
   },
@@ -292,7 +353,16 @@ const $ = {
       return { text: '' };
     },
   },
-  agent: { register: async () => ({}) },
+  agent: {
+    register: async (spec: { name: string; model?: string; effort?: string; tools?: readonly string[] }) => {
+      registeredAgents.set(spec.name, spec);
+      return {};
+    },
+    list: async () => {
+      if (agentListDown) throw new Error('no list in this build');
+      return agentList;
+    },
+  },
   model: {
     fork: async (input: { prompt: string }) => {
       forks.push(input.prompt);
@@ -848,6 +918,54 @@ describe('jev-governor hooks against a fake engine', () => {
     expect(next.context ?? []).toHaveLength(0);
   });
 
+  it('auto fresh: a new task on a large chat with a cold cache clears it and the message goes in with a capsule', async () => {
+    await startSession('auto-session');
+    messages = oldChat();
+    timers.length = 0;
+    commandsRun.length = 0;
+    submitted.length = 0;
+    jevNewTopic = 0.95;
+    try {
+      const out = await emit('prompt.submit', { text: 'Сделай новый экран настроек для профиля', origin: { kind: 'composer' } });
+      expect(out.drop).toContain('новая задача');
+      await until(() => sessionId === 'auto-session-cleared' && submitted.length > 0);
+      expect(commandsRun).toContain('clear');
+      expect(submitted.at(-1)).toEqual({ text: 'Сделай новый экран настроек для профиля', asUser: true });
+      const entered = await emit('prompt.submit', { text: 'Сделай новый экран настроек для профиля', origin: { kind: 'plugin' } });
+      expect(entered.context?.[0]).toContain('# Context from a previous chat');
+      const oldLedger = [...files.entries()].filter(([p]) => p.endsWith('/auto-session.jsonl')).map(([, t]) => t).join('');
+      expect(oldLedger).toContain('"auto":true');
+      // Right after: the cooldown keeps the next message in the new chat.
+      const next = await emit('prompt.submit', { text: 'Ещё одна совсем другая задача про отчёты', origin: { kind: 'composer' } });
+      expect(next.drop).toBeUndefined();
+    } finally {
+      jevNewTopic = 0.1;
+    }
+  });
+
+  it('auto fresh leaves the chat alone: not a new task, a small context, a short follow-up', async () => {
+    await startSession('auto-keep');
+    messages = oldChat();
+    commandsRun.length = 0;
+    // Jev says it continues the work.
+    jevNewTopic = 0.3;
+    expect((await emit('prompt.submit', { text: 'Допиши тесты к капсуле', origin: { kind: 'composer' } })).drop).toBeUndefined();
+    // A small chat: Jev is not even asked.
+    jevNewTopic = 0.95;
+    contextTokens = 40_000;
+    const asked = bodies.length;
+    try {
+      expect((await emit('prompt.submit', { text: 'Сделай совсем другой проект', origin: { kind: 'composer' } })).drop).toBeUndefined();
+      expect(bodies.slice(asked).some((b) => b.includes('"new_topic"') && !b.includes('"tier_'))).toBe(false);
+    } finally {
+      contextTokens = 412_000;
+    }
+    // A bare "go on" never clears.
+    expect((await emit('prompt.submit', { text: 'да', origin: { kind: 'composer' } })).drop).toBeUndefined();
+    jevNewTopic = 0.1;
+    expect(commandsRun).not.toContain('clear');
+  });
+
   it('a test run Claude Code saved to disk is trimmed from that file, failures included', async () => {
     await startSession('persisted-session');
     const saved = '/home/r/.claude/projects/-work-app/persisted-session/tool-results/b1.txt';
@@ -1183,6 +1301,65 @@ describe('jev-governor hooks against a fake engine', () => {
     expect(ledger).toContain('"kind":"list"');
   });
 
+  it('holds configured MCP servers back at the start and connects one when the model asks', async () => {
+    await startSession('mcp-session');
+    expect(registeredTools.find((t) => t.name === 'mcp_servers')).toMatchObject({ isDeferred: false });
+    const raise = (server: string, provider: string) =>
+      emit('mcp.connect', { server, provider: { plugin: provider, tier: 'user' } }, async () => ({ value: { isConnected: true, server } }), { plugin: 'engine' });
+    expect((await raise('claude.ai Higgsfield', 'mcp:claude.ai Higgsfield')).value.isConnected).toBe(false);
+    expect((await raise('claude.ai Locked', 'mcp:claude.ai Locked')).value.isConnected).toBe(false);
+    // Pinned servers and a plugin's own server join as before.
+    expect((await raise('my-simple-shell', 'mcp:my-simple-shell')).value.isConnected).toBe(true);
+    expect((await raise('plugin:easel:charts', 'easel')).value.isConnected).toBe(true);
+    // Another plugin's own $.mcp.connect is not the mod's to hold.
+    expect((await emit('mcp.connect', { server: 'claude.ai Higgsfield', provider: { plugin: 'mcp:claude.ai Higgsfield', tier: 'user' } }, async () => ({ value: { isConnected: true } }), { plugin: 'other' })).value.isConnected).toBe(true);
+
+    const call = async (input: Record<string, unknown>): Promise<string> =>
+      (await emit('tool.call', { tool: 'mcp__jev-governor__mcp_servers', tool_use_id: `m${Math.random()}`, ...input }, async () => ({ deny: 'not served' }))).result;
+    const list = await call({ action: 'list' });
+    expect(list).toContain('- claude.ai Higgsfield: no description yet');
+    expect(list).not.toContain('my-simple-shell');
+    expect(await call({ action: 'connect', server: 'notion' })).toContain('ask the owner');
+    expect(await call({ action: 'connect', server: 'higgsfield' })).toContain('Connected claude.ai Higgsfield');
+    expect(mcpConnects).toContain('claude.ai Higgsfield');
+    expect(await call({ action: 'connect', server: 'locked' })).toContain('sign in');
+    // Connected now: a later raise of the engine lets it through.
+    expect((await raise('claude.ai Higgsfield', 'mcp:claude.ai Higgsfield')).value.isConnected).toBe(true);
+    expect(await call({ action: 'describe', server: 'Higgsfield', description: 'Images, video and audio generation.' })).toContain('Kept for claude.ai Higgsfield');
+    expect((store.get('mcp-catalog') as Record<string, { description?: string }>)['claude.ai Higgsfield']?.description).toBe('Images, video and audio generation.');
+    const after = await call({ action: 'list' });
+    expect(after).toContain('Connected on demand in this chat');
+    expect(after).toContain('- claude.ai Higgsfield: Images, video and audio generation.');
+    // mcp-recipes' catalog marks the servers that have ready recipes (stale ones left out); a pinned one stays out of the list.
+    const recipes = `${HOME}/Documents/mcp-recipes/servers/catalog.json`;
+    files.set(recipes, JSON.stringify({ servers: { 'claude.ai Higgsfield': { recipes: ['image', 'video'], stale: ['video'] }, 'my-simple-shell': { recipes: ['run'], stale: [] } } }));
+    try {
+      const marked = await call({ action: 'list' });
+      expect(marked).toContain('- claude.ai Higgsfield: Images, video and audio generation. Has recipes in mcp-recipes (image): run those there first');
+      expect(marked).not.toContain('my-simple-shell');
+    } finally {
+      files.delete(recipes);
+    }
+    expect(await call({ action: 'list' })).not.toContain('Has recipes');
+
+    const step = handlers.get('turn.step')![0]!($, { turnId: 'mcp1', model: 'claude-opus-5-5' }, async function* () {
+      return undefined;
+    }) as AsyncGenerator;
+    for await (const _ of step);
+    await until(() => [...files.entries()].some(([p, t]) => p.endsWith('mcp-session.jsonl') && t.includes('"kind":"mcp"')));
+    const ledger = [...files.entries()].filter(([p]) => p.endsWith('mcp-session.jsonl')).map(([, t]) => t).join('');
+    expect(ledger).toContain('"held":["claude.ai Higgsfield","claude.ai Locked"]');
+  });
+
+  it('passes every MCP server through when the on-demand mode is off', async () => {
+    const cfg = JSON.parse(files.get(`${DATA}/config.json`)!);
+    files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, tools: { ...cfg.tools, mcpOnDemand: false } }));
+    await startSession('mcp-off-session');
+    const result = await emit('mcp.connect', { server: 'claude.ai Roblox', provider: { plugin: 'mcp:claude.ai Roblox', tier: 'user' } }, async () => ({ value: { isConnected: true } }), { plugin: 'engine' });
+    expect(result.value.isConnected).toBe(true);
+    files.set(`${DATA}/config.json`, JSON.stringify(cfg));
+  });
+
   it('puts long unused tools behind ToolSearch once per process, and records calls for the next chats', async () => {
     await startSession('tools-session');
     const describe = (tool: string, description: string, isDeferred?: true) =>
@@ -1303,7 +1480,8 @@ describe('jev-governor hooks against a fake engine', () => {
   it('Fable mode: every turn and subagent runs on the one model, Jev is asked only for the effort', async () => {
     const before = files.get(`${DATA}/config.json`)!;
     const config = JSON.parse(before);
-    config.fable = { enabled: true, model: 'claude-fable-5-2' };
+    // Helpers pinned too (`fable.helpers: 'fable'`): the mode as it was before the routed default.
+    config.fable = { enabled: true, model: 'claude-fable-5-2', helpers: 'fable' };
     files.set(`${DATA}/config.json`, JSON.stringify(config));
     await startSession('fable-session');
     messages = oldChat();
@@ -1410,6 +1588,87 @@ describe('jev-governor hooks against a fake engine', () => {
     }
   });
 
+  it('Fable mode, helpers routed (the default): the main chat and its forks on Fable, subagents routed by difficulty, effort capped', async () => {
+    const before = files.get(`${DATA}/config.json`)!;
+    const config = JSON.parse(before);
+    config.fable = { enabled: true, model: 'claude-fable-5-2' };
+    files.set(`${DATA}/config.json`, JSON.stringify(config));
+    await startSession('fable-helpers');
+    messages = oldChat();
+    const ledgerOf = (id: string): Record<string, any>[] =>
+      [...files.entries()].filter(([p]) => p.endsWith(`${id}.jsonl`)).flatMap(([, t]) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+    const step = async (e: Record<string, unknown>): Promise<{ model: string; effort: unknown }> => {
+      let seen = { model: '', effort: undefined as unknown };
+      const it = handlers.get('turn.step')![0]!($, e, async function* (x: any) {
+        seen = { model: x.model, effort: x.effort };
+        yield x;
+      });
+      for await (const _ of it as AsyncIterable<unknown>) {
+        // drain
+      }
+      return seen;
+    };
+    const turn = async (id: string, text: string): Promise<{ model: string; effort: unknown }> => {
+      await emit('turn.start', { turnId: id, text });
+      return step({ turnId: id, model: sessionModel, effort: 'xhigh' });
+    };
+    const spawn = async (description: string, model?: string): Promise<{ seen: any; result: any }> => {
+      let seen: any;
+      const result = await emit(
+        'agent.spawn',
+        { subagentType: 'general-purpose', description, prompt: `Do: ${description}`, parentModel: 'claude-fable-5-2', ...(model ? { model } : {}) },
+        async (x: any) => {
+          seen = x;
+          return { agentId: `h-${description}`, model: x.model ?? x.parentModel };
+        },
+      );
+      return { seen, result };
+    };
+    const tierBefore = jevTier;
+    const scoreBefore = jevEffortScore;
+    try {
+      jevTier = 'standard';
+      jevEffortScore = 2;
+      // The main chat: Fable, the effort Jev's.
+      expect(await turn('h1', 'переименуй переменную в одном файле')).toEqual({ model: 'claude-fable-5-2', effort: 'high' });
+      // A helper Jev reads as easy goes to the standard model, not to Fable, and its tier is asked.
+      jevEffortScore = 1;
+      bodies.length = 0;
+      const helper = await spawn('Rename the helper');
+      expect(helper.seen.model).toBe('claude-sonnet-5-5');
+      const asked = bodies.flatMap((b) => Object.keys((JSON.parse(b) as { questions?: Record<string, unknown> }).questions ?? {}));
+      expect(asked.some((name) => name.startsWith('tier_'))).toBe(true);
+      expect(await step({ turnId: 'h2', agentId: helper.result.agentId, model: 'claude-sonnet-5-5', effort: 'xhigh' })).toEqual({ model: 'claude-sonnet-5-5', effort: 'medium' });
+      const sub = ledgerOf('fable-helpers').filter((e) => e.kind === 'subagent').at(-1)!;
+      expect(sub).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'medium' });
+      expect(sub.reasons.join(' ')).toContain('helpers routed');
+      // A hard one goes to the strong model.
+      jevTier = 'strong';
+      expect((await spawn('Find the race in the scheduler')).seen.model).toBe('claude-opus-5-5');
+      // A model the call names is kept.
+      jevTier = 'standard';
+      expect((await spawn('Summarize the README', 'claude-haiku-5-5')).seen.model).toBe('claude-haiku-5-5');
+      // A fork (and any loop the mod never saw spawned) follows the main chat onto Fable.
+      expect((await step({ turnId: 'h3', agentId: 'fork-r1', model: 'claude-opus-5-5', effort: 'high' })).model).toBe('claude-fable-5-2');
+      // The mode's maximum effort holds for helpers too.
+      config.fable.maxEffort = 'high';
+      files.set(`${DATA}/config.json`, JSON.stringify(config));
+      await emit('command.run', { command: 'jevg', args: 'reload' }, async () => ({ text: '' }));
+      jevTier = 'strong';
+      jevEffortScore = 4;
+      const hard = await spawn('Untangle the queue worker leak');
+      expect(hard.seen.model).toBe('claude-opus-5-5');
+      expect(await step({ turnId: 'h4', agentId: hard.result.agentId, model: 'claude-opus-5-5', effort: 'max' })).toEqual({ model: 'claude-opus-5-5', effort: 'high' });
+      // /jevg status says the helpers are routed.
+      expect((await emit('command.run', { command: 'jevg', args: 'status' }, async () => ({ text: '' }))).text).toContain('helpers routed');
+    } finally {
+      jevTier = tierBefore;
+      jevEffortScore = scoreBefore;
+      files.set(`${DATA}/config.json`, before);
+      await emit('command.run', { command: 'jevg', args: 'reload' }, async () => ({ text: '' }));
+    }
+  });
+
   it('/jevg chat fable | fable:<effort> | default | auto: the chat\'s own Fable mode over the settings, remembered for it, never written to the file', async () => {
     const before = files.get(`${DATA}/config.json`)!;
     const fileFable = (): { enabled?: boolean; maxEffort?: string } => JSON.parse(files.get(`${DATA}/config.json`)!).fable ?? {};
@@ -1437,7 +1696,7 @@ describe('jev-governor hooks against a fake engine', () => {
       jevEffortScore = 4;
       expect((await turn('c1', 'переименуй переменную в одном файле')).model).not.toBe('claude-fable-5-2');
       // fable: the mode is on here, with the settings' maximum effort.
-      expect(await cmd('chat fable')).toContain('ON in this chat');
+      expect(await cmd('chat fable')).toContain('everything on Fable 5.2 in this chat');
       expect(await turn('c2', 'разберись с утечкой памяти в воркере очереди')).toEqual({ model: 'claude-fable-5-2', effort: 'max' });
       // fable:<effort>: with the chat's own maximum.
       expect(await cmd('chat fable:high')).toContain('effort up to high');
@@ -1461,9 +1720,9 @@ describe('jev-governor hooks against a fake engine', () => {
       await startSession('chat-fable-session');
       expect(await cmd('chat default')).toContain('OFF in this chat (on in the settings)');
       expect((await turn('c7', 'поправь опечатку в комментарии')).model).not.toBe('claude-fable-5-2');
-      expect(await cmd('status')).toMatch(/mode is off in this chat|выключен в этом чате/);
+      expect(await cmd('status')).toMatch(/Fable is off in this chat|выключен в этом чате/);
       expect(fileFable().enabled).toBe(true);
-      expect(await cmd('chat auto')).toContain('as in the settings (on');
+      expect(await cmd('chat auto')).toContain('as in the settings (everything on');
       expect((await turn('c8', 'поправь ещё одну опечатку')).model).toBe('claude-fable-5-2');
       // The model is the settings' field, also while the mode is off there: another Fable version.
       const other = JSON.parse(files.get(`${DATA}/config.json`)!);
@@ -1471,7 +1730,7 @@ describe('jev-governor hooks against a fake engine', () => {
       files.set(`${DATA}/config.json`, JSON.stringify(other));
       await startSession('chat-fable-model');
       expect((await turn('c9', 'переименуй переменную в одном файле')).model).not.toMatch(/fable/);
-      expect(await cmd('chat fable')).toContain('ON in this chat on Fable 5.1');
+      expect(await cmd('chat fable')).toContain('everything on Fable 5.1 in this chat');
       expect((await turn('c10', 'добавь проверку входных данных в обработчик')).model).toBe('claude-fable-5-1');
       other.fable.model = 'claude-fable-5';
       files.set(`${DATA}/config.json`, JSON.stringify(other));
@@ -1794,6 +2053,149 @@ describe('jev-governor hooks against a fake engine', () => {
         await flush(Infinity); // the idle timer fires
         expect(texts(PROJECT)).toContain(GOOD);
       });
+
+      it('a turn that goes on after it was read (a background agent hands back) is read again when the chat goes quiet, and the note loses its interim state', async () => {
+        await setup('as-again', { autoSaveEveryTurns: 10 });
+        const INTERIM = 'The chat is building translation; two agents are working in parallel and the build is not yet verified end to end in the browser.';
+        const FINAL = 'The chat built translation and speech; both agents finished and everything was verified end to end in the browser; nothing is open.';
+        const ask = turn('добавь перевод слов через google и озвучку, проверь в браузере', 'Запустил двух агентов параллельно: сервер и веб. Жду их, потом проверю в браузере.');
+        messages = ask;
+        extractReply = JSON.stringify({ facts: [], session: INTERIM });
+        await finishTurn('t1');
+        await flush(Infinity);
+        expect(texts(PROJECT)).toContain(INTERIM);
+        // The agents hand back: the harness's messages are no prompt of the person's, the same turn goes on.
+        messages = [...ask, { role: 'assistant', text: 'Оба агента закончили; проверил в браузере: перевод и озвучка работают, всё готово.', toolUses: [] }];
+        extractReply = JSON.stringify({ facts: [], session: FINAL });
+        await finishTurn('t2');
+        await flush(Infinity);
+        const notes = mnemaFacts.get(PROJECT)!.filter((f) => f.tags.includes('session') && f.status === 'active');
+        expect(notes.map((f) => f.text)).toEqual([FINAL]);
+        expect(extractCalls.at(-1)!.prompt).toContain('was read before, at an earlier point, and has gone on since');
+        expect(extractCalls.at(-1)!.prompt).toContain('Оба агента закончили');
+        // Nothing changed since: no third reading.
+        const readings = extractCalls.length;
+        await finishTurn('t3');
+        await flush(Infinity);
+        expect(extractCalls).toHaveLength(readings);
+      });
+
+      it('a turn finished while a reading runs is read after the quiet stretch, not lost', async () => {
+        await setup('as-race', { autoSaveEveryTurns: 2 });
+        const real = $.model.complete;
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((r) => (release = r));
+        $.model.complete = (async (input: never) => {
+          await gate;
+          return real(input);
+        }) as never;
+        try {
+          await finishTurn('t1');
+          await finishTurn('t2');
+          await flush(); // the reading of t1–t2 starts and waits on the model
+          messages = [...messages, ...turn('и ещё: храним ключи кэша в store, а не в файле', 'Хорошо, ключи кэша теперь в store: файл больше не нужен.')];
+          await finishTurn('t3'); // finished while the reading runs
+          release();
+          await flush();
+        } finally {
+          $.model.complete = real;
+        }
+        expect(extractCalls.filter((c: any) => c.system?.includes("maintain a developer's long-term memory"))).toHaveLength(1);
+        await flush(Infinity); // the quiet stretch
+        const reads = extractCalls.filter((c: any) => c.system?.includes("maintain a developer's long-term memory"));
+        expect(reads).toHaveLength(2);
+        expect(reads[1]!.prompt).toContain('ключи кэша');
+      });
+
+      it('a short final answer of a turn read before ("Both passed. Shipped.") still brings the note to its end state', async () => {
+        await setup('as-short', { autoSaveEveryTurns: 10 });
+        const INTERIM = 'The chat is building translation; two agents are working in parallel and the build is not yet verified end to end in the browser.';
+        const FINAL = 'The chat built translation and speech; both agents passed their checks and the work shipped; nothing is open.';
+        const ask = turn('добавь перевод слов через google и озвучку, проверь в браузере', 'Запустил двух агентов параллельно: сервер и веб. Жду их, потом проверю в браузере.');
+        messages = ask;
+        extractReply = JSON.stringify({ facts: [], session: INTERIM });
+        await finishTurn('t1');
+        await flush(Infinity);
+        messages = [...ask, { role: 'assistant', text: 'Both passed. Shipped.', toolUses: [] }];
+        extractReply = JSON.stringify({ facts: [], session: FINAL });
+        await finishTurn('t2');
+        await flush(Infinity);
+        const notes = mnemaFacts.get(PROJECT)!.filter((f) => f.tags.includes('session') && f.status === 'active');
+        expect(notes.map((f) => f.text)).toEqual([FINAL]);
+        expect(extractCalls.at(-1)!.prompt).toContain('Both passed. Shipped.');
+      });
+
+      it('a quiet-stretch reading skipped while another reading runs is set again once that one ends', async () => {
+        await setup('as-missed', { autoSaveEveryTurns: 10 });
+        const real = $.model.complete;
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((r) => (release = r));
+        $.model.complete = (async (input: never) => {
+          await gate;
+          return real(input);
+        }) as never;
+        const reads = () => extractCalls.filter((c: any) => c.system?.includes("maintain a developer's long-term memory"));
+        try {
+          const saving = cmd('memory save'); // reads the two turns there are and waits on the model
+          await flush();
+          messages = [...messages, ...turn('и ещё: храним ключи кэша в store, а не в файле', 'Хорошо, ключи кэша теперь в store: файл больше не нужен.')];
+          await finishTurn('t3');
+          await flush(Infinity); // the quiet stretch passes while that reading runs: skipped as busy
+          release();
+          await saving;
+        } finally {
+          $.model.complete = real;
+        }
+        expect(reads()).toHaveLength(1);
+        expect(reads()[0]!.prompt).not.toContain('ключи кэша');
+        await flush(Infinity); // the quiet-stretch reading set again
+        expect(reads()).toHaveLength(2);
+        expect(reads()[1]!.prompt).toContain('ключи кэша');
+      });
+
+      it('a candidate that replaces a stored fact on the same topic retires it; a repeat of a stored fact is dropped', async () => {
+        await setup('as-replace');
+        const VAGUE = addFact(PROJECT, 'In app the standard Google Translate web address returns a suspicious traffic page, so translation must use another endpoint.', ['gotcha', 'auto']);
+        const PRECISE = 'In app translate.google.com answers a suspicious traffic page to the server, so translation calls translate.googleapis.com/translate_a/single with client=gtx, which needs no key.';
+        const WEAKER = 'The standard Google Translate web address returns a suspicious traffic page in app.';
+        extractReply = JSON.stringify({
+          facts: [
+            { text: WEAKER, type: 'gotcha', scope: 'project' },
+            { text: PRECISE, type: 'gotcha', scope: 'project', replaces: VAGUE.id },
+          ],
+          session: NOTE,
+        });
+        criticReply = '{"keep":[0]}';
+        await cmd('memory save');
+        expect(extractCalls[0]!.prompt).toContain(`(id ${VAGUE.id})`);
+        expect(texts(PROJECT)).toContain(PRECISE);
+        expect(texts(PROJECT)).not.toContain(WEAKER);
+        expect(mnemaFacts.get(PROJECT)!.find((f) => f.id === VAGUE.id)!.status).toBe('superseded');
+      });
+
+      it('a project fact cannot retire the person\'s pinned preference: it is saved as new and the preference stays', async () => {
+        await setup('as-pinned');
+        const PREF = addFact(ME, 'The developer wants answers in Russian and work committed without asking.', ['preference'], { importance: 'high', kind: 'preference', pinned: true });
+        const FACT = 'In app the commit hook runs the vitest suite and tsc, so one commit takes about a minute here.';
+        extractReply = JSON.stringify({ facts: [{ text: FACT, type: 'workflow', scope: 'project', replaces: PREF.id }], session: NOTE });
+        await cmd('memory save');
+        expect(extractCalls[0]!.prompt).toContain(`(id ${PREF.id})`);
+        expect(texts(PROJECT)).toContain(FACT);
+        expect(mnemaFacts.get(ME)!.find((f) => f.id === PREF.id)!.status).toBe('active');
+        expect(writes().filter((w) => w.path.includes(PREF.id))).toEqual([]);
+      });
+
+      it('a reading run again after a save that left the old fact unretired adds no second copy and retires it then', async () => {
+        await setup('as-replay');
+        const OLD = addFact(PROJECT, 'In app translation must use another endpoint than the Google Translate web address.', ['gotcha', 'auto']);
+        const NEW = 'In app translation calls translate.googleapis.com/translate_a/single with client=gtx, which needs no key.';
+        // The earlier save added it; its retirement of the old fact did not go through.
+        addFact(PROJECT, NEW, ['gotcha', 'auto']);
+        extractReply = JSON.stringify({ facts: [{ text: NEW, type: 'gotcha', scope: 'project', replaces: OLD.id }], session: NOTE });
+        await cmd('memory save');
+        expect(texts(PROJECT).filter((t) => t === NEW)).toHaveLength(1);
+        expect(mnemaFacts.get(PROJECT)!.find((f) => f.id === OLD.id)!.status).toBe('superseded');
+      });
     });
 
     it('off: no recall, and the model is refused the memory tools; a chat with the mod off is left alone', async () => {
@@ -1860,6 +2262,639 @@ describe('jev-governor hooks against a fake engine', () => {
       expect(recall.decision).toBe('deny');
       expect(recall.reason).toContain('already recalled');
       expect((await emit('tool.check', { tool: 'mcp__mnema-memory__search', input: {} }, async () => ({ decision: 'ask' }))).decision).toBe('allow');
+    });
+
+    it('corp.enabled: the first task is also put to the corporations, told which notes the chat has; off or away, nothing changes', async () => {
+      const setCorp = (corp: Record<string, unknown>): void => {
+        const cfg = JSON.parse(files.get(`${DATA}/config.json`)!);
+        files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, corp }));
+      };
+      service();
+      addFact(PROJECT, 'Payments retry through the queue in src/pay/retry.ts', ['decision']);
+      await setMemory({ enabled: true });
+      await startSession('corp-off');
+      sessionTurns = 0;
+      corpCalls.length = 0;
+      expect((await emit('prompt.submit', { text: 'почини падающую проверку в модуле оплаты' })).context).toHaveLength(1);
+      expect(corpCalls).toHaveLength(0);
+
+      setCorp({ enabled: true, url: 'http://127.0.0.1:9911' });
+      try {
+        await startSession('corp-on');
+        sessionTurns = 0;
+        const result = await emit('prompt.submit', { text: 'почини падающую проверку в модуле оплаты' });
+        expect(result.context).toHaveLength(2);
+        expect(result.context[1]).toContain('<corporation source="corpags">');
+        expect(result.context[1]).toContain('Advisor says hello.');
+        expect(corpCalls).toHaveLength(1);
+        expect(corpCalls[0]).toMatchObject({ message: 'почини падающую проверку в модуле оплаты', depth: 'light', client: 'claude-code', session: 'corp-on' });
+        expect(corpCalls[0].shownFactIds.length).toBeGreaterThan(0);
+        expect(result.context[0]).toContain(`(id ${corpCalls[0].shownFactIds[0]})`);
+        // The ledger names the request the consult opened.
+        expect(ledgerOf('corp-on').find((e) => e.kind === 'memory' && e.memory.action === 'corp')?.memory).toMatchObject({ ok: true, requestId: corpRequest });
+        // Once per chat, like the recall.
+        await emit('prompt.submit', { text: 'теперь добавь тест на повторную попытку оплаты' });
+        expect(corpCalls).toHaveLength(1);
+
+        corpUp = false;
+        await startSession('corp-away');
+        sessionTurns = 0;
+        expect((await emit('prompt.submit', { text: 'почини падающую проверку в модуле оплаты' })).context).toHaveLength(1);
+      } finally {
+        corpUp = true;
+        setCorp({ enabled: false });
+      }
+    });
+
+    it('corp requests: turns, spawns and usage carry the request; a subagent spawned under A that ends after B was asked counts for A', async () => {
+      const setCorp = (corp: Record<string, unknown>): void => {
+        const cfg = JSON.parse(files.get(`${DATA}/config.json`)!);
+        files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, corp }));
+      };
+      const usage = { model: 'claude-opus-5-5', input_tokens: 5, output_tokens: 200, cache_read_input_tokens: 10_000, cache_creation_input_tokens: 500 };
+      const done = (turnId: string, agentId?: string): Promise<unknown> =>
+        emit('turn.complete', { turnId, ...(agentId ? { agentId } : {}), answer: 'ok', reason: 'answer', isAborted: false, durationMs: 1, usage }, async () => ({ text: '' }));
+      const task = (session: string, text: string): Promise<unknown> => {
+        sessionTurns = 0;
+        return startSession(session).then(() => emit('prompt.submit', { text }));
+      };
+      /** A main turn's start and first step (where its `turn` entry is written). */
+      const begin = async (turnId: string, text: string): Promise<void> => {
+        await emit('turn.start', { turnId, text });
+        const step = handlers.get('turn.step')![0]!($, { turnId, index: 0, model: sessionModel, effort: 'high' }, async function* (x: any) {
+          yield x;
+        });
+        for await (const _ of step as AsyncIterable<unknown>) {
+          // drain
+        }
+      };
+      service();
+      addFact(PROJECT, 'Payments retry through the queue in src/pay/retry.ts', ['decision']);
+      await setMemory({ enabled: true });
+      setCorp({ enabled: true, url: 'http://127.0.0.1:9911' });
+      try {
+        corpRequest = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+        await task('reqs-a', 'почини падающую проверку в модуле оплаты');
+        await begin('reqs-a1', 'почини падающую проверку в модуле оплаты');
+        await emit('agent.spawn', { subagentType: 'general-purpose', description: 'Fix retries', prompt: 'Fix the payment retry schedule in src/pay/retry.ts.', parentModel: 'claude-opus-5-5' }, async (x: any) => ({
+          agentId: 'reqs-sub',
+          model: x.model ?? x.parentModel,
+        }));
+        await done('reqs-a1');
+        const a = ledgerOf('reqs-a');
+        expect(a.find((e) => e.kind === 'memory' && e.memory.action === 'corp')?.memory.requestId).toBe('0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d');
+        expect(a.filter((e) => ['turn', 'subagent', 'usage'].includes(e.kind)).map((e) => [e.kind, e.req])).toEqual([
+          ['turn', '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d'],
+          ['subagent', '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d'],
+          ['usage', '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d'],
+        ]);
+        // Other entries carry no request.
+        expect(a.filter((e) => e.kind === 'memory').every((e) => e.req === undefined)).toBe(true);
+
+        // A later task in the same chat: the model consults Corpags itself; what follows bills to that request.
+        const C = '4e5f6a7b-8c9d-4eaf-8b1c-3d4e5f6a7b8c';
+        // Corpags' MCP `consult` returns only the brief's text; the id is in its heading (pipeline/text.rs:529).
+        const reply = `# Brief from Shop (request \`${C}\`)\nThe owner's rules.\n\n## What the staff know\n- Payments go through Stripe.`;
+        await emit('tool.call', { tool: 'mcp__corpags__consult', tool_use_id: 'reqs-consult', message: 'next task' }, async () => ({ result: [{ type: 'text', text: reply }], text: reply }));
+        await begin('reqs-a2', 'теперь добавь тест на повторную попытку оплаты');
+        await done('reqs-a2');
+        expect(ledgerOf('reqs-a').filter((e) => e.kind === 'usage' || e.kind === 'turn').map((e) => e.req)).toEqual(['0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', C, C]);
+        // A subagent's own consult (or an errored one) does not move the chat's request.
+        const old = '# Brief from Shop (request `0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d`)\nThe owner\'s rules.';
+        await emit('tool.call', { tool: 'mcp__corpags__consult', tool_use_id: 'reqs-consult-2', agentId: 'reqs-sub' }, async () => ({ result: [{ type: 'text', text: old }], text: old }));
+        await emit('tool.call', { tool: 'mcp__corpags__consult', tool_use_id: 'reqs-consult-3' }, async () => ({ result: old, isError: true, text: old }));
+        await begin('reqs-a3', 'а теперь проверь соседний модуль');
+        expect(ledgerOf('reqs-a').filter((e) => e.kind === 'turn').at(-1)?.req).toBe(C);
+        // Another consult in the same chat answers with a work packet (pipeline/text.rs:281), its id only
+        // in the content array the engine passes as the result: the usage after it lands on that id.
+        const D = '5f6a7b8c-9d0e-4f1a-9b2c-4d5e6f7a8b9c';
+        const packet = `# Corpags work packet (request \`${D}\`)\n\nYou now speak for the staff of the corporations below.`;
+        await emit('tool.call', { tool: 'mcp__corpags__consult', tool_use_id: 'reqs-consult-4' }, async () => ({ result: [{ type: 'text', text: packet }] }));
+        await done('reqs-a3');
+        expect(ledgerOf('reqs-a').filter((e) => e.kind === 'usage').map((e) => e.req).slice(-2)).toEqual([C, D]);
+
+        // A /clear: the next conversation opens request B while the subagent still runs.
+        corpRequest = '1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d5e';
+        await task('reqs-b', 'добавь тест на повторную попытку оплаты');
+        await begin('reqs-b1', 'добавь тест на повторную попытку оплаты');
+        await done('reqs-sub-t', 'reqs-sub');
+        await done('reqs-b1');
+        const b = ledgerOf('reqs-b').filter((e) => e.kind === 'usage');
+        expect(b.map((e) => [e.scope, e.req])).toEqual([
+          ['subagent', '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d'],
+          ['main', '1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d5e'],
+        ]);
+
+        // A consult that failed opens none: the chat's usage goes to no request.
+        corpUp = false;
+        await task('reqs-c', 'почини падающую проверку в модуле оплаты');
+        await begin('reqs-c1', 'почини падающую проверку в модуле оплаты');
+        await done('reqs-c1');
+        expect(ledgerOf('reqs-c').filter((e) => e.kind === 'usage' || e.kind === 'turn').map((e) => e.req)).toEqual([undefined, undefined]);
+
+        // An id that is not the service's lowercase UUID is neither kept nor stamped.
+        corpUp = true;
+        corpRequest = 'req-old-style';
+        await task('reqs-d', 'почини падающую проверку в модуле оплаты');
+        await begin('reqs-d1', 'почини падающую проверку в модуле оплаты');
+        await done('reqs-d1');
+        const d = ledgerOf('reqs-d');
+        expect(d.find((e) => e.kind === 'memory' && e.memory.action === 'corp')?.memory).toMatchObject({ ok: true });
+        expect(d.find((e) => e.kind === 'memory' && e.memory.action === 'corp')?.memory.requestId).toBeUndefined();
+        expect(d.filter((e) => e.kind === 'usage' || e.kind === 'turn').map((e) => e.req)).toEqual([undefined, undefined]);
+
+        // A resumed chat in a new process keeps its last request, the packet's (from the store).
+        S.requests.current.clear();
+        corpUp = true;
+        await startSession('reqs-a');
+        await begin('reqs-a4', 'а теперь проверь соседний модуль');
+        expect(ledgerOf('reqs-a').filter((e) => e.kind === 'turn').at(-1)?.req).toBe('5f6a7b8c-9d0e-4f1a-9b2c-4d5e6f7a8b9c');
+      } finally {
+        corpUp = true;
+        corpRequest = '9f8e5f6a-7b8c-4d9e-bf0a-2b3c4d5e6f7a';
+        setCorp({ enabled: false });
+      }
+    });
+
+    describe('/jevg corp off|on: no corporation at all in this chat', () => {
+      const setCorp = (corp: Record<string, unknown>): void => {
+        const cfg = JSON.parse(files.get(`${DATA}/config.json`)!);
+        files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, corp }));
+      };
+      const reply = (args: string): Promise<string> => cmd(args);
+      const listOf = (names: string[]) => names.map((name) => ({ name, description: name, mcp: name.startsWith('mcp__') }));
+      const POOL = ['Bash', 'mcp__corpags__consult', 'mcp__corpags__report', 'mcp__mnema-memory__recall', 'mcp__my-simple-shell__start_run'];
+      const pool = async (): Promise<string[]> => (await emit('tool.list', {}, async () => ({ value: listOf(POOL) }))).value.map((t: { name: string }) => t.name);
+      const INSTRUCTIONS = [
+        'Some intro.',
+        '# MCP Server Instructions',
+        '',
+        'The following MCP servers have provided instructions for how to use their tools and resources:',
+        '',
+        '## corpags',
+        "Corpags is the owner's corporation of memory.",
+        '## Not a server heading',
+        'still Corpags.',
+        '',
+        '## mnema-memory',
+        'Mnema gives you long-term memory.',
+      ].join('\n');
+      const section = (text: string | null): Promise<any> => emit('prompt.section', { name: 'mcp_instructions' }, async () => ({ text }));
+
+      it('bench.hideServers: a control arm with the mod off has no Corpags tools or instructions', async () => {
+        const before = files.get(`${DATA}/config.json`)!;
+        try {
+          const config = JSON.parse(before);
+          config.enabled = false;
+          config.bench = { hideServers: ['corpags'] };
+          files.set(`${DATA}/config.json`, JSON.stringify(config));
+          await startSession('bench-arm-a');
+          expect(await pool()).toEqual(POOL.filter((t) => !t.startsWith('mcp__corpags__')));
+          const text = (await section(INSTRUCTIONS)).text as string;
+          expect(text).not.toContain('Corpags');
+          expect(text).toContain('Mnema gives you long-term memory.');
+          config.bench = { hideServers: [] };
+          files.set(`${DATA}/config.json`, JSON.stringify(config));
+          await startSession('bench-arm-off');
+          expect(await pool()).toEqual(POOL);
+        } finally {
+          files.set(`${DATA}/config.json`, before);
+        }
+      });
+
+      it('parses on, off and the state, kept for the chat only, ledgered, the setting left alone', async () => {
+        setCorp({ enabled: true, url: 'http://127.0.0.1:9911' });
+        try {
+          await startSession('corp-cmd');
+          invalidations.length = 0;
+          expect(await reply('corp')).toContain('включены');
+          expect(await reply('corp status')).toContain('включены');
+          expect(await reply('corp maybe')).toContain('Usage: /jevg corp on|off');
+          expect(store.get('chat:corp-cmd')).toBeUndefined();
+          expect(invalidations).toEqual([]);
+
+          const off = await reply('corp OFF');
+          expect(off).toContain('ВЫКЛЮЧЕНЫ');
+          expect(await reply('corp')).toContain('ВЫКЛЮЧЕНЫ');
+          expect((await reply('status')).split('\n').some((l) => l.startsWith('Corpags выключен в этом чате'))).toBe(true);
+          expect(store.get('chat:corp-cmd')).toMatchObject({ off: false, corpOff: true });
+          expect(invalidations).toEqual(['tool.list', 'prompt.section', 'prompt.attachment']);
+          expect(ledgerOf('corp-cmd').filter((e) => e.kind === 'chat').map((e) => e.text)).toEqual(['/jevg corp off']);
+          // The mod's setting is the owner's global one: untouched.
+          expect(JSON.parse(files.get(`${DATA}/config.json`)!).corp).toMatchObject({ enabled: true, url: 'http://127.0.0.1:9911' });
+          // The other switches of the chat go on as they were.
+          expect(await reply('chat')).toContain('mod on');
+
+          // Another chat is not affected; this one comes back off after a restart or a resume.
+          await startSession('corp-other');
+          expect(await reply('corp')).toContain('включены');
+          expect(store.get('chat:corp-other')).toBeUndefined();
+          await startSession('corp-cmd');
+          expect(await reply('corp')).toContain('ВЫКЛЮЧЕНЫ');
+
+          const on = await reply('corp on');
+          expect(on).toContain('включены');
+          expect(store.get('chat:corp-cmd')).not.toHaveProperty('corpOff');
+          expect(ledgerOf('corp-cmd').filter((e) => e.kind === 'chat').map((e) => e.text)).toEqual(['/jevg corp off', '/jevg corp on']);
+          await startSession('corp-cmd');
+          expect(await reply('corp')).toContain('включены');
+        } finally {
+          setCorp({ enabled: false });
+        }
+      });
+
+      it('answers in the language of the chat', async () => {
+        seedConfig('en');
+        try {
+          await startSession('corp-en');
+          expect(await reply('corp off')).toContain('Corpags in this chat: OFF');
+          expect(await reply('corp on')).toContain('Corpags in this chat: on');
+          expect(await reply('corp x')).toContain('Usage: /jevg corp on|off');
+        } finally {
+          seedConfig('ru');
+        }
+      });
+
+      it('puts no consult to a corp-off chat; the same task in a chat with them on still gets one', async () => {
+        service();
+        addFact(PROJECT, 'Payments retry through the queue in src/pay/retry.ts', ['decision']);
+        await setMemory({ enabled: true });
+        setCorp({ enabled: true, url: 'http://127.0.0.1:9911' });
+        try {
+          await startSession('corp-skipped');
+          await reply('corp off');
+          sessionTurns = 0;
+          corpCalls.length = 0;
+          const result = await emit('prompt.submit', { text: 'почини падающую проверку в модуле оплаты' });
+          expect(result.context).toHaveLength(1);
+          expect(result.context[0]).toContain('src/pay/retry.ts');
+          expect(corpCalls).toHaveLength(0);
+
+          // A subagent of that chat gets the project's notes but no corporation either.
+          jevTier = 'standard';
+          const prompt = `Find where payment retries are scheduled and how the backoff is chosen. ${'Look through the services and the queue workers. '.repeat(5)}`;
+          let spawned: any;
+          await emit('agent.spawn', { subagentType: 'Explore', description: 'Find payment retries', prompt, parentModel: 'claude-opus-5-5' }, async (x: any) => {
+            spawned = x;
+            return { agentId: 'corp-skipped-1', model: x.model ?? x.parentModel };
+          });
+          expect(spawned.prompt).not.toMatch(/corporation|Corpags/i);
+          expect(corpCalls).toHaveLength(0);
+
+          // The next chat, switched on again: the consult goes out.
+          await startSession('corp-asked');
+          sessionTurns = 0;
+          const asked = await emit('prompt.submit', { text: 'почини падающую проверку в модуле оплаты' });
+          expect(asked.context).toHaveLength(2);
+          expect(corpCalls).toHaveLength(1);
+        } finally {
+          jevTier = 'strong';
+          setCorp({ enabled: false });
+        }
+      });
+
+      it('keeps the limit windows going to Corpags: they belong to Claude, not to a chat', async () => {
+        setCorp({ enabled: true, url: 'http://127.0.0.1:9911' });
+        try {
+          await startSession('corp-limits');
+          await reply('corp off');
+          simRateLimits = [{ kind: 'five_hour', percentUsed: 12, resetsAt: '2026-11-21T20:00:00.000Z' }];
+          limitCalls.length = 0;
+          await emit('turn.start', { turnId: 'corp-limits-1', text: 'Объясни, как работает кэш' });
+          await until(() => limitCalls.length > 0);
+          expect(limitCalls).toHaveLength(1);
+          expect(limitCalls[0].windows[0]).toMatchObject({ id: '5h', usedPercent: 12 });
+        } finally {
+          simRateLimits = [];
+          setCorp({ enabled: false });
+        }
+      });
+
+      it('corp.spend: spend rows go to Corpags at startup and at a main turn end, at most once in 10 minutes, also where Corpags or the mod is off', async () => {
+        const day = `${DATA}/ledger/2026-11-20`;
+        const STATE = `${DATA}/spend-sync.json`;
+        const sent = (): any[] => spendCalls.flatMap((c) => c.items);
+        const entry = (session: string, more: Record<string, unknown> = {}): string =>
+          `${JSON.stringify({ ts: '2026-11-20T10:00:00.000Z', session, project: 'shop', v: '0.3.29', kind: 'turn', scope: 'main', ...more })}\n`;
+        const turnEnd = (turnId: string, agentId?: string): Promise<unknown> =>
+          emit('turn.complete', { turnId, ...(agentId ? { agentId } : {}), answer: 'ok', reason: 'answer', isAborted: false, durationMs: 1 }, async () => ({ text: '' }));
+        const settle = (): Promise<void> => until(() => false);
+        setCorp({ enabled: true, url: 'http://127.0.0.1:9911' });
+        try {
+          files.delete(STATE);
+          files.set(`${day}/spend-old.jsonl`, entry('spend-old', { origin: 'scheduled-trigger', text: '<scheduled-task name="corpags-loop">', req: '3d4e5f6a-7b8c-4d9e-bf0a-2b3c4d5e6f7a' }));
+          S.spendSync.at = 0;
+          spendCalls.length = 0;
+          await startSession('spend-1');
+          await until(() => files.has(STATE));
+          expect(sent().find((r) => r.session === 'spend-old')).toMatchObject({ day: '2026-11-20', project: 'shop', turns: 1, loop: true, scheduled: true, modVersion: '0.3.29' });
+          // Each row carries its spend per Corpags request.
+          expect(sent().find((r) => r.session === 'spend-old')?.requests).toEqual([
+            { requestId: '3d4e5f6a-7b8c-4d9e-bf0a-2b3c4d5e6f7a', firstAt: Date.parse('2026-11-20T10:00:00.000Z'), lastAt: Date.parse('2026-11-20T10:00:00.000Z'), turns: 1, subagents: 0, mainUsd: 0, subUsd: 0, packetUsd: 0, modUsd: 0, activeMs: 0 },
+          ]);
+          expect(spendCalls.every((c) => c.items.length >= 1 && c.items.length <= 200)).toBe(true);
+          expect(JSON.parse(files.get(STATE) ?? '{}').files['2026-11-20/spend-old']).toBe(1);
+
+          // Corpags and the mod off in this chat: still sent, but not twice in 10 minutes nor for a subagent's turn.
+          await reply('corp off');
+          await reply('chat off');
+          files.set(`${day}/spend-new.jsonl`, entry('spend-new'));
+          spendCalls.length = 0;
+          await turnEnd('spend-t1');
+          await settle();
+          expect(spendCalls).toHaveLength(0);
+          S.spendSync.at = Date.now() - 600_001;
+          await turnEnd('spend-t2', 'spend-agent');
+          await settle();
+          expect(spendCalls).toHaveLength(0);
+          await turnEnd('spend-t3');
+          await until(() => spendCalls.length > 0);
+          expect(sent().map((r) => r.session)).toEqual(['spend-new']);
+
+          // corp.spend off: nothing.
+          setCorp({ enabled: true, url: 'http://127.0.0.1:9911', spend: false });
+          await reply('reload');
+          files.set(`${day}/spend-off.jsonl`, entry('spend-off'));
+          S.spendSync.at = 0;
+          spendCalls.length = 0;
+          await turnEnd('spend-t4');
+          await settle();
+          expect(spendCalls).toHaveLength(0);
+
+          // The service away: the file stays unsent, one error line however often it fails.
+          setCorp({ enabled: true, url: 'http://127.0.0.1:9911' });
+          await reply('reload');
+          corpUp = false;
+          S.spendSync.logged = false;
+          for (const id of ['spend-t5', 'spend-t6']) {
+            S.spendSync.at = 0;
+            await turnEnd(id);
+            await settle();
+          }
+          expect(sent().map((r) => r.session)).toEqual(['spend-off', 'spend-off']);
+          expect(JSON.parse(files.get(STATE) ?? '{}').files['2026-11-20/spend-off']).toBeUndefined();
+          const errors = ledgerOf('spend-1').filter((e) => e.kind === 'error');
+          expect(errors).toHaveLength(1);
+          expect(errors[0]?.text).toContain('spend sync: fetch failed');
+
+          // Refused as invalid (HTTP 400, error.code bad_request): passed over, said in the ledger, the sync goes on.
+          corpUp = true;
+          spendRefuse = true;
+          S.spendSync.at = 0;
+          await turnEnd('spend-t7');
+          await until(() => JSON.parse(files.get(STATE) ?? '{}').files['2026-11-20/spend-off'] !== undefined);
+          expect(JSON.parse(files.get(STATE) ?? '{}').files['2026-11-20/spend-off']).toBeDefined();
+          expect(ledgerOf('spend-1').filter((e) => e.kind === 'error').at(-1)?.text).toContain('spend sync: 1 row(s) refused as invalid, passed over: HTTP 400 bad_request: items[0].requests[0].requestId');
+
+          // Stored, but Corpags dropped some request slices: their count and first reasons go to the ledger.
+          spendRefuse = false;
+          spendAnswer = JSON.stringify({
+            ok: true,
+            stored: 1,
+            droppedSlices: 2,
+            dropped: ['items[0].requests[1]: repeated requestId', 'items[0].requests[2]: activeMs is not an integer'],
+          });
+          const dropped = (): string[] =>
+            ledgerOf('spend-1')
+              .filter((e) => e.kind === 'error' && e.text.includes('dropped by Corpags'))
+              .map((e) => (e.kind === 'error' ? e.text : ''));
+          files.set(`${day}/spend-drop.jsonl`, entry('spend-drop', { req: '3d4e5f6a-7b8c-4d9e-bf0a-2b3c4d5e6f7a' }));
+          S.spendSync.at = 0;
+          await turnEnd('spend-t8');
+          await until(() => dropped().length > 0);
+          expect(dropped()).toEqual([
+            'spend sync: 2 request slice(s) dropped by Corpags: items[0].requests[1]: repeated requestId; items[0].requests[2]: activeMs is not an integer',
+          ]);
+        } finally {
+          spendAnswer = '{"ok":true,"stored":1,"droppedSlices":0,"dropped":[]}';
+          spendRefuse = false;
+          corpUp = true;
+          S.spendSync.at = Date.now();
+          await reply('chat on');
+          setCorp({ enabled: false });
+        }
+      });
+
+      it('holds the Corpags tools out of the pool and its instructions out of the prompt, for the chat only, until it is switched on', async () => {
+        await startSession('corp-held');
+        // On: nothing is held (the server is pinned in the on-demand mode).
+        expect(await pool()).toEqual(POOL);
+        expect((await section(INSTRUCTIONS)).text).toBe(INSTRUCTIONS);
+
+        await reply('corp off');
+        // The model's and every subagent's pool: the server's tools are gone, nothing else.
+        expect(await pool()).toEqual(['Bash', 'mcp__mnema-memory__recall', 'mcp__my-simple-shell__start_run']);
+        const cut = await section(INSTRUCTIONS);
+        expect(cut.text).not.toMatch(/corpags|Corpags/);
+        expect(cut.text).toContain('Some intro.');
+        expect(cut.text).toContain('## mnema-memory\nMnema gives you long-term memory.');
+        // The change reaches a thread that sent the old text already.
+        expect(cut.breakPromptCache).toBe(true);
+        const delta = await emit('prompt.attachment', { type: 'mcp_instructions_delta', text: INSTRUCTIONS, origin: { kind: 'engine' } }, async () => ({ text: INSTRUCTIONS }));
+        expect(delta.text).not.toMatch(/corpags|Corpags/);
+        // No known server after it: the end is ambiguous, so the cut stops at the next heading and the rest stays.
+        expect((await section(INSTRUCTIONS.split('## mnema-memory')[0]!.trimEnd())).text).toBe(
+          ['Some intro.', '# MCP Server Instructions', '', 'The following MCP servers have provided instructions for how to use their tools and resources:', '', '## Not a server heading', 'still Corpags.'].join('\n'),
+        );
+        // Only Corpags had instructions: the block leaves with it.
+        expect((await section('Some intro.\n# MCP Server Instructions\n\n## corpags\nOnly Corpags.')).text).toBe('Some intro.');
+        expect((await section('# MCP Server Instructions\n\n## corpags\nOnly this.')).text).toBeNull();
+        // Other text is left alone.
+        expect((await section('A plain section.')).text).toBe('A plain section.');
+        expect((await section(null)).text).toBeNull();
+
+        // The model's own `mcp_servers` tool does not bring it back.
+        const call = async (input: Record<string, unknown>): Promise<string> =>
+          (await emit('tool.call', { tool: 'mcp__jev-governor__mcp_servers', tool_use_id: `c${Math.random()}`, ...input }, async () => ({ deny: 'not served' }))).result;
+        expect(await call({ action: 'list' })).toContain('switched off in this chat by the owner');
+        expect(await call({ action: 'connect', server: 'corpags' })).toContain('do not add, connect or call it');
+        expect(mcpConnects).not.toContain('corpags');
+
+        // Another chat sees everything; coming back finds it held; switching on brings the tools back.
+        await startSession('corp-held-other');
+        expect(await pool()).toEqual(POOL);
+        expect((await section(INSTRUCTIONS)).text).toBe(INSTRUCTIONS);
+        await startSession('corp-held');
+        expect(await pool()).toEqual(['Bash', 'mcp__mnema-memory__recall', 'mcp__my-simple-shell__start_run']);
+        invalidations.length = 0;
+        expect(await reply('corp on')).toContain('Инструменты вернутся');
+        expect(invalidations).toEqual(['tool.list', 'prompt.section', 'prompt.attachment']);
+        expect(await pool()).toEqual(POOL);
+      });
+
+      it('holds them also when the on-demand mode is off, and cuts the section at the next server whatever its spelling', async () => {
+        const cfg = JSON.parse(files.get(`${DATA}/config.json`)!);
+        files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, tools: { ...cfg.tools, mcpOnDemand: false } }));
+        try {
+          await startSession('corp-nodemand');
+          await reply('corp off');
+          const names = [...POOL, 'mcp__claude_ai_Gmail__search'];
+          const listed = (await emit('tool.list', {}, async () => ({ value: listOf(names) }))).value.map((t: { name: string }) => t.name);
+          expect(listed).toEqual(['Bash', 'mcp__mnema-memory__recall', 'mcp__my-simple-shell__start_run', 'mcp__claude_ai_Gmail__search']);
+          // The wire name says `claude_ai_Gmail`, the heading `claude.ai Gmail`: the same server, so Corpags's section ends there.
+          const text = INSTRUCTIONS.replace('## mnema-memory', '## claude.ai Gmail\nMail notes.\n## mnema-memory');
+          const cut = (await section(text)).text as string;
+          expect(cut).not.toMatch(/corpags|Corpags/);
+          expect(cut).toContain('## claude.ai Gmail\nMail notes.');
+          expect(cut).toContain('## mnema-memory');
+        } finally {
+          files.set(`${DATA}/config.json`, JSON.stringify(cfg));
+        }
+      });
+
+      it('does nothing to the pool and the prompt while the mod is off in the chat (/jevg chat off)', async () => {
+        await startSession('corp-modoff');
+        await reply('corp off');
+        const text = await reply('chat off');
+        expect(text).toContain('mod OFF');
+        expect(await pool()).toEqual(POOL);
+        expect((await section(INSTRUCTIONS)).text).toBe(INSTRUCTIONS);
+        await reply('chat on');
+        expect(await pool()).not.toContain('mcp__corpags__consult');
+      });
+
+      it('asks the pool and the instructions again when a config load moves the state: the mod disabled and enabled again by /jevg reload', async () => {
+        const cfg = JSON.parse(files.get(`${DATA}/config.json`)!);
+        const all = ['tool.list', 'prompt.section', 'prompt.attachment'];
+        try {
+          await startSession('corp-reload');
+          await reply('corp off');
+          expect(await pool()).not.toContain('mcp__corpags__consult');
+          files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, enabled: false }));
+          invalidations.length = 0;
+          await reply('reload');
+          expect(invalidations).toEqual(all);
+          expect(await pool()).toEqual(POOL);
+          files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, enabled: true }));
+          invalidations.length = 0;
+          await reply('reload');
+          expect(invalidations).toEqual(all);
+          expect(await pool()).not.toContain('mcp__corpags__consult');
+          // A load that leaves the state as it was asks nothing again.
+          invalidations.length = 0;
+          await reply('reload');
+          expect(invalidations).toEqual([]);
+        } finally {
+          files.set(`${DATA}/config.json`, JSON.stringify(cfg));
+        }
+      });
+
+      /** Corpags not pinned: held at the engine's connect raise (connected once a test before connected it), as a host server in the pool. */
+      const mcpCall = async (input: Record<string, unknown>): Promise<string> =>
+        (await emit('tool.call', { tool: 'mcp__jev-governor__mcp_servers', tool_use_id: `cc${Math.random()}`, ...input }, async () => ({ deny: 'not served' }))).result;
+      const withCorpHeld = async (id: string, body: (raisedConnected: boolean) => Promise<void>): Promise<void> => {
+        const cfg = JSON.parse(files.get(`${DATA}/config.json`)!);
+        files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, tools: { ...cfg.tools, mcpPinned: ['mnema-memory', 'my-simple-shell'] } }));
+        try {
+          await startSession(id);
+          await reply('corp off');
+          const raised = await emit('mcp.connect', { server: 'corpags', provider: { plugin: 'mcp:corpags', tier: 'user' } }, async () => ({ value: { isConnected: true, server: 'corpags' } }), { plugin: 'engine' });
+          await body(raised.value.isConnected);
+        } finally {
+          // Leave Corpags connected (not held) for the tests after this one.
+          await reply('corp on');
+          await mcpCall({ action: 'connect', server: 'corpags' });
+          files.set(`${DATA}/config.json`, JSON.stringify(cfg));
+        }
+      };
+
+      it('refuses a connect of Corpags by an abbreviation too, on the engine connect and the host release paths', async () => {
+        await withCorpHeld('corp-abbrev', async (raisedConnected) => {
+          expect(raisedConnected).toBe(false);
+          mcpConnects.length = 0;
+          for (const server of ['corp', 'CORPAGS', 'corpag']) expect(await mcpCall({ action: 'connect', server })).toContain('do not add, connect or call it');
+          expect(mcpConnects).toEqual([]);
+          // Held as a host server too now: a connect would release it into the pool.
+          expect(await pool()).not.toContain('mcp__corpags__consult');
+          invalidations.length = 0;
+          const answer = await mcpCall({ action: 'connect', server: 'corp' });
+          expect(answer).toContain('do not add, connect or call it');
+          expect(answer).not.toContain('Connected');
+          expect(invalidations).toEqual([]);
+          expect(await pool()).not.toContain('mcp__corpags__consult');
+        });
+      });
+
+      it('ends the cut at a server without tools that the engine raised a connect for, keeping its instructions', async () => {
+        await startSession('corp-toolless');
+        await reply('corp off');
+        await pool();
+        const raised = await emit('mcp.connect', { server: 'plugin:docs:resources', provider: { plugin: 'docs', tier: 'user' } }, async () => ({ value: { isConnected: true, server: 'plugin:docs:resources' } }), { plugin: 'engine' });
+        expect(raised.value.isConnected).toBe(true);
+        const text = INSTRUCTIONS.replace('## mnema-memory', '## plugin:docs:resources\nResources only.\n## mnema-memory');
+        const cut = (await section(text)).text as string;
+        expect(cut).not.toMatch(/corpags|Corpags/);
+        expect(cut).toContain('## plugin:docs:resources\nResources only.\n## mnema-memory');
+      });
+
+      it('cuts only the engine\'s MCP instructions: a mentioned README or another section that quotes them is left whole', async () => {
+        await startSession('corp-readme');
+        await reply('corp off');
+        await pool();
+        const attachment = (type: string) => emit('prompt.attachment', { type, text: INSTRUCTIONS, origin: { kind: 'engine' } }, async () => ({ text: INSTRUCTIONS }));
+        for (const type of ['file', 'nested_memory', 'instructions']) expect((await attachment(type)).text).toBe(INSTRUCTIONS);
+        expect((await emit('prompt.section', { name: 'memory', text: INSTRUCTIONS }, async () => ({ text: INSTRUCTIONS }))).text).toBe(INSTRUCTIONS);
+        expect((await attachment('mcp_instructions_delta')).text).not.toMatch(/corpags|Corpags/);
+        expect((await section(INSTRUCTIONS)).text).not.toMatch(/corpags|Corpags/);
+      });
+
+      it('lets a Read or Grep of an output the mod saved through without a prompt, reading the arguments off input', async () => {
+        await startSession('saved-read');
+        const saved = `${DATA}/outputs/saved-read/pruned/x.txt`;
+        files.set(saved, 'kept output');
+        try {
+          const check = (tool: string, input: Record<string, unknown>) => emit('tool.check', { tool, input }, async () => ({ decision: 'ask' }));
+          expect((await check('Read', { file_path: saved })).decision).toBe('allow');
+          expect((await check('Grep', { pattern: 'x', path: saved })).decision).toBe('allow');
+          expect((await check('Read', { file_path: `${HOME}/notes.txt` })).decision).toBe('ask');
+        } finally {
+          files.delete(saved);
+        }
+      });
+
+      it('refuses an mcp-recipes call that would reach Corpags while it is off, and leaves other recipes alone', async () => {
+        await startSession('corp-recipes');
+        await reply('corp off');
+        const check = (input: Record<string, unknown>) => emit('tool.check', { tool: 'mcp__mcp-recipes__run', input }, async () => ({ decision: 'ask' }));
+        const refused = await check({ server: 'corpags', tool: 'consult', args: {} });
+        expect(refused).toMatchObject({ decision: 'deny', reason: expect.stringContaining('do not add, connect or call it') });
+        expect((await check({ recipe: 'corpags/brief' })).decision).toBe('deny');
+        expect((await check({ recipe: 'my-simple-shell/run', args: { command: 'npm test' } })).decision).toBe('ask');
+        await reply('corp on');
+        expect((await check({ server: 'corpags', tool: 'consult' })).decision).toBe('ask');
+      });
+
+      it('lists a held Corpags in neither list while it is off, with one line saying so', async () => {
+        await withCorpHeld('corp-list', async () => {
+          const list = await mcpCall({ action: 'list' });
+          expect(list).not.toMatch(/^- corpags/m);
+          expect(list.split('\n').filter((l) => /corpags/i.test(l))).toEqual([expect.stringContaining('switched off in this chat by the owner')]);
+          await reply('corp on');
+          expect(await mcpCall({ action: 'list' })).toMatch(/^- corpags/m);
+          await reply('corp off');
+        });
+      });
+    });
+
+    it('a desktop chat that starts in a spare folder recalls the project it was moved to before its first prompt', async () => {
+      service();
+      addFact(PROJECT, 'Payments retry through the queue in src/pay/retry.ts', ['decision']);
+      await setMemory({ enabled: true });
+      // The app opens the chat in its spare folder; the person picks the project, then types.
+      sessionRoot = '/home/r/.claude/spares/spare-Ab12Cd';
+      try {
+        await startSession('mem-spare');
+        sessionTurns = 0;
+        sessionRoot = '/work/app';
+        mnemaCalls.length = 0;
+        const result = await emit('prompt.submit', { text: 'почини падающую проверку в модуле оплаты', origin: { kind: 'sdk' } });
+        expect(mnemaCalls.map((c) => c.path)).toContain(`/v1/users/${PROJECT}/recall`);
+        expect(mnemaCalls.some((c) => c.path.includes('spare'))).toBe(false);
+        expect(result.context?.[0]).toContain('src/pay/retry.ts');
+        expect(ledgerOf('mem-spare').find((e) => e.kind === 'memory')).toMatchObject({ project: 'app', memory: { memory: PROJECT, project: 1 } });
+      } finally {
+        sessionRoot = '/work/app';
+      }
     });
 
     it('recalls for the person\'s message whatever the client (the desktop app sends it as an SDK turn) and for a handed-over task, not for a notification', async () => {
@@ -2111,6 +3146,201 @@ describe('jev-governor hooks against a fake engine', () => {
     });
   });
 
+  describe('agent limit (agents.warnAt, agents.max)', () => {
+    const setAgents = async (agents: Record<string, unknown>): Promise<void> => {
+      const cfg = JSON.parse(files.get(`${DATA}/config.json`) ?? '{}');
+      files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, agents: { ...cfg.agents, ...agents } }));
+      await emit('command.run', { command: 'jevg', args: 'reload' }, async () => ({ text: '' }));
+    };
+    const running = (n: number, status = 'running') => Array.from({ length: n }, (_, i) => ({ id: `ag${i}`, status, description: `job ${i}`, type: 'general-purpose' }));
+    const callAgent = (id: string, agentId?: string, core?: () => Promise<unknown>) =>
+      emit('tool.call', { tool: 'Agent', tool_use_id: id, ...(agentId ? { agentId } : {}), description: 'job', prompt: 'do the job', run_in_background: true }, core ?? (async () => ({ result: { status: 'async_launched' }, text: 'launched' })));
+    const NOTE = 'More than 6 agents running: the owner wants any run above 6 agents agreed with him in the plan before starting.';
+
+    it('up to 6 running: the call goes as it is; from 6 on it goes with the owner\'s note; at 30 it is refused', async () => {
+      await startSession('cap-1');
+      await setAgents({ warnAt: 6, max: 30 });
+      agentList = running(5);
+      expect((await callAgent('c1')).context).toBeUndefined();
+      // Finished agents do not count.
+      agentList = [...running(5), ...running(4, 'completed').map((a) => ({ ...a, id: `done-${a.id}` }))];
+      expect((await callAgent('c2')).context).toBeUndefined();
+      agentList = running(6);
+      const warned = await callAgent('c3');
+      expect(warned.result).toEqual({ status: 'async_launched' });
+      expect(warned.context).toEqual([NOTE]);
+      // A subagent starting its own agent counts toward the same session total.
+      agentList = running(30);
+      let started = false;
+      const refused = await callAgent('c4', 'ag3', async () => ((started = true), { result: {} }));
+      expect(started).toBe(false);
+      expect(refused.deny).toContain('30 agents are already running');
+      expect(refused.deny).toContain('agents.max');
+      const lines = [...files.entries()].filter(([p]) => p.endsWith('cap-1.jsonl')).flatMap(([, t]) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+      expect(lines.filter((l) => l.kind === 'agent-limit').map((l) => [l.scope, l.count])).toEqual([
+        ['main', 6],
+        ['subagent', 30],
+      ]);
+      agentList = [];
+    });
+
+    it('calls of one message count each other before their agents are listed; without the list, the agents seen start and not finish', async () => {
+      await startSession('cap-2');
+      await setAgents({ warnAt: 2, max: 3 });
+      agentList = [];
+      // Three calls side by side: each waits in its tool until released, none listed yet.
+      const gates: (() => void)[] = [];
+      const hold = () => new Promise<unknown>((r) => gates.push(() => r({ result: {} })));
+      const a = callAgent('p1', undefined, hold);
+      const b = callAgent('p2', undefined, hold);
+      await new Promise<void>((r) => void macrotask(r));
+      const third = await callAgent('p3');
+      gates.forEach((g) => g());
+      const [ra, rb] = await Promise.all([a, b]);
+      expect(ra.context).toBeUndefined();
+      expect(rb.context).toBeUndefined();
+      expect(third.context).toEqual([expect.stringContaining('More than 2 agents running')]);
+      // No list from the engine: agents that started and have not finished are counted.
+      agentListDown = true;
+      try {
+        for (const id of ['s1', 's2', 's3']) await emit('agent.spawn', { tool_use_id: '', subagentType: 'Explore', description: 'look', prompt: 'look around', parentModel: 'claude-opus-5-5', fork: false, background: true }, async () => ({ agentId: id, model: 'm' }));
+        expect((await callAgent('q1')).deny).toContain('3 agents are already running');
+        await emit('turn.complete', { turnId: 'x', agentId: 's1', answer: 'done', reason: 'answer', isAborted: false, durationMs: 1 }, async () => ({ text: '' }));
+        expect((await callAgent('q2')).context).toEqual([expect.stringContaining('More than 2 agents running')]);
+      } finally {
+        agentListDown = false;
+      }
+      await setAgents({ warnAt: 6, max: 30 });
+    });
+
+    const capLines = (id: string) =>
+      [...files.entries()].filter(([p]) => p.endsWith(`${id}.jsonl`)).flatMap(([, t]) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l))).filter((l) => l.kind === 'agent-limit');
+    const spawnSeen = (id: string, more: Record<string, unknown> = {}) =>
+      emit('agent.spawn', { tool_use_id: '', subagentType: 'Explore', description: 'look', prompt: 'look around', parentModel: 'claude-opus-5-5', fork: false, background: true, ...more }, async () => ({ agentId: id, model: 'm', ...(more.isTeammate ? { teammateId: id } : {}) }));
+    const tick = () => new Promise<void>((r) => void macrotask(r));
+
+    it('a list that is missing or throws at once: the agents seen are counted, and nothing is left reserved', async () => {
+      await startSession('cap-3');
+      await setAgents({ warnAt: 2, max: 30 });
+      const agent = $.agent as { list?: unknown };
+      const list = agent.list;
+      try {
+        agent.list = () => {
+          throw new Error('not in this build');
+        };
+        for (const id of ['t1', 't2']) await spawnSeen(id);
+        expect((await callAgent('m1')).context).toEqual([expect.stringContaining('More than 2 agents running')]);
+        delete agent.list;
+        await emit('turn.complete', { turnId: 'x', agentId: 't1', answer: 'done', reason: 'answer', isAborted: false, durationMs: 1 }, async () => ({ text: '' }));
+        // One running, and m1 holds no reservation any more.
+        expect((await callAgent('m2')).context).toBeUndefined();
+      } finally {
+        agent.list = list;
+      }
+      await setAgents({ warnAt: 6, max: 30 });
+    });
+
+    it('in shadow mode the verdict is logged and the call goes through as it is', async () => {
+      await startSession('cap-4');
+      await setAgents({ warnAt: 2, max: 3 });
+      const before = files.get(`${DATA}/config.json`)!;
+      files.set(`${DATA}/config.json`, JSON.stringify({ ...JSON.parse(before), mode: 'shadow' }));
+      await emit('command.run', { command: 'jevg', args: 'reload' }, async () => ({ text: '' }));
+      try {
+        agentList = running(2);
+        expect((await callAgent('h1')).context).toBeUndefined();
+        agentList = running(3);
+        let started = false;
+        const passed = await callAgent('h2', undefined, async () => ((started = true), { result: { status: 'async_launched' } }));
+        expect(started).toBe(true);
+        expect(passed.deny).toBeUndefined();
+        expect(capLines('cap-4').map((l) => [l.count, l.applied, l.text.split(':')[0]])).toEqual([
+          [2, false, 'note'],
+          [3, false, 'refused'],
+        ]);
+      } finally {
+        files.set(`${DATA}/config.json`, before);
+        await emit('command.run', { command: 'jevg', args: 'reload' }, async () => ({ text: '' }));
+        agentList = [];
+      }
+      await setAgents({ warnAt: 6, max: 30 });
+    });
+
+    it('a call\'s agent that starts while another call reads the list is counted once', async () => {
+      await startSession('cap-5');
+      await setAgents({ warnAt: 2, max: 30 });
+      agentList = [];
+      const agent = $.agent as { list: () => Promise<unknown> };
+      const list = agent.list;
+      let startA: () => void = () => undefined;
+      const gateA = new Promise<void>((r) => (startA = r));
+      let finishA: () => void = () => undefined;
+      const doneA = new Promise<void>((r) => (finishA = r));
+      // d1's tool starts its agent when let, then runs until finished.
+      const d1 = callAgent('d1', undefined, async () => {
+        await gateA;
+        await emit('agent.spawn', { tool_use_id: 'd1', subagentType: 'Explore', description: 'job', prompt: 'do the job', parentModel: 'claude-opus-5-5', fork: false, background: false }, async () => ({ agentId: 'x1', model: 'm' }));
+        agentList = [{ id: 'x1', status: 'running', description: 'job', type: 'Explore' }];
+        await doneA;
+        return { result: {} };
+      });
+      await tick();
+      let readList: () => void = () => undefined;
+      const listGate = new Promise<void>((r) => (readList = r));
+      agent.list = async () => {
+        await listGate;
+        return agentList;
+      };
+      try {
+        const d2 = callAgent('d2');
+        await tick();
+        startA();
+        for (let i = 0; i < 100 && agentList.length === 0; i++) await tick();
+        expect(agentList).toHaveLength(1);
+        readList();
+        // x1 is listed: d1 does not count again as a call under way.
+        expect((await d2).context).toBeUndefined();
+      } finally {
+        agent.list = list;
+        finishA();
+        await d1;
+        agentList = [];
+      }
+      expect(capLines('cap-5')).toEqual([]);
+      await setAgents({ warnAt: 6, max: 30 });
+    });
+
+    it('without the list: a teammate is not held, an agent never seen ending is let go after an hour, and /clear starts the count over', async () => {
+      await startSession('cap-6');
+      await setAgents({ warnAt: 2, max: 30 });
+      agentListDown = true;
+      const realNow = Date.now;
+      const note = [expect.stringContaining('More than 2 agents running')];
+      try {
+        // A teammate in a terminal pane ends nowhere the mod sees: it is not held.
+        await spawnSeen('scout@team', { isTeammate: true, name: 'scout' });
+        await spawnSeen('w1');
+        expect((await callAgent('r1')).context).toBeUndefined();
+        await spawnSeen('w2');
+        expect((await callAgent('r2')).context).toEqual(note);
+        // An hour and more without their ends: let go.
+        Date.now = () => realNow() + 61 * 60_000;
+        expect((await callAgent('r3')).context).toBeUndefined();
+        Date.now = realNow;
+        await spawnSeen('w3');
+        await spawnSeen('w4');
+        expect((await callAgent('r4')).context).toEqual(note);
+        // /clear: the process goes on under another id, the count starts from none.
+        await ($.command as { run: (input: { command: string }) => Promise<unknown> }).run({ command: 'clear' });
+        expect((await callAgent('r5')).context).toBeUndefined();
+      } finally {
+        Date.now = realNow;
+        agentListDown = false;
+      }
+      await setAgents({ warnAt: 6, max: 30 });
+    });
+  });
+
   describe('short-lived workers (briefs, scope note, roles)', () => {
     const setCfg = async (patch: { agents?: Record<string, unknown>; router?: Record<string, unknown> }): Promise<void> => {
       const cfg = JSON.parse(files.get(`${DATA}/config.json`) ?? '{}');
@@ -2145,9 +3375,18 @@ describe('jev-governor hooks against a fake engine', () => {
       expect(agent.description).toContain('Done when:');
       expect(agent.description.match(/Writing the prompt \(jev-governor\)/g)).toHaveLength(1);
       expect((await describe('Bash', 'Run a command.')).description).toBe('Run a command.');
+      // A description that lists the mod's agent types still gets the guide, once.
+      const listed = (await describe('Agent', 'Launch a new agent.\n- jev-governor:scout: lookups')).description;
+      expect(listed.match(/Writing the prompt \(jev-governor\)/g)).toHaveLength(1);
+      expect((await describe('Agent', listed)).description).toBe(listed);
       await setCfg({ agents: { delegationGuide: false } });
       await startSession('guide-session-2');
-      expect((await describe('Agent', 'Launch a new agent.')).description).toBe('Launch a new agent.');
+      // Without the brief template the choice of agent stays: no model by habit, the scout for lookups.
+      const bare = (await describe('Agent', 'Launch a new agent.')).description;
+      expect(bare).not.toContain('Writing the prompt');
+      expect(bare).toContain('Leave `model` out');
+      expect(bare).toContain('jev-governor:scout');
+      expect(bare).not.toContain('fable-advisor');
       await setCfg({ agents: { delegationGuide: true } });
     });
 
@@ -2177,7 +3416,7 @@ describe('jev-governor hooks against a fake engine', () => {
       await setCfg({ agents: { brief: 'on' } });
       try {
         jevTier = 'strong';
-        Object.assign(jevBrief, { complete: 0.9, tooBig: 0.9, steps: 4 });
+        Object.assign(jevBrief, { complete: 0.9, tooBig: 0.97, steps: 4 });
         const big = await spawn('Build the whole billing system', 'deny-1');
         expect(big.seen).toBeUndefined();
         expect(big.result.deny).toContain('too large for one subagent');
@@ -2206,7 +3445,7 @@ describe('jev-governor hooks against a fake engine', () => {
     it('records but does not refuse in shadow, and a search agent is never refused', async () => {
       await startSession('shadow-brief-session');
       try {
-        Object.assign(jevBrief, { complete: 0.9, tooBig: 0.9, steps: 4 });
+        Object.assign(jevBrief, { complete: 0.9, tooBig: 0.97, steps: 4 });
         const big = await spawn('Build the whole billing system', 'sb-1');
         expect(big.result.deny).toBeUndefined();
         expect(ledgerOf('shadow-brief-session').find((e) => e.kind === 'subagent')?.brief).toMatchObject({ verdict: 'big', mode: 'shadow' });
@@ -2254,4 +3493,402 @@ describe('jev-governor hooks against a fake engine', () => {
     });
   });
 
+  describe('Fable on call and the scout', () => {
+    const cmd = async (args: string): Promise<string> => (await emit('command.run', { command: 'jevg', args }, async () => ({ text: '' }))).text;
+    const setFable = async (patch: Record<string, unknown>): Promise<void> => {
+      const cfg = JSON.parse(files.get(`${DATA}/config.json`) ?? '{}');
+      files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, fable: { ...cfg.fable, ...patch } }));
+      await cmd('reload');
+    };
+    const ledgerOf = (id: string): Record<string, any>[] =>
+      [...files.entries()].filter(([p]) => p.endsWith(`${id}.jsonl`)).flatMap(([, t]) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+    const offered = async (agent: string): Promise<boolean> => (await emit('agent.offer', { agent }, async () => ({ isOffered: true }))).isOffered !== false;
+    const spawn = async (subagentType: string, agentId: string, extra: Record<string, unknown> = {}): Promise<any> => {
+      let seen: any;
+      await emit(
+        'agent.spawn',
+        { subagentType, description: 'Check the plan', prompt: 'Decision: keep one SQLite file per user. Question: is it safe?', parentModel: 'claude-opus-5-5', ...extra },
+        async (x: any) => {
+          seen = x;
+          return { agentId, model: x.model ?? x.parentModel };
+        },
+      );
+      return seen;
+    };
+    const tool = async (id: string, input: Record<string, unknown>, isError = false, result?: unknown): Promise<any> =>
+      emit('tool.call', { tool_use_id: id, ...input }, async () => ({ ...(isError ? { isError: true } : {}), ...(result !== undefined ? { result } : {}) }));
+    const notes = (r: any): string => (r.context ?? []).join('\n');
+    const before = (): string => files.get(`${DATA}/config.json`)!;
+    let saved = '';
+    const riskyBefore = jevRisky;
+
+    it('registers both agents read-only, the advisor on Fable and the scout on the light model', async () => {
+      saved = before();
+      try {
+        await setFable({ advisor: true });
+        await startSession('advisor-register');
+        expect(registeredAgents.get('fable-advisor')).toMatchObject({ model: 'claude-fable-5-2', effort: 'xhigh' });
+        expect(registeredAgents.get('scout')).toMatchObject({ model: 'claude-haiku-5-5' });
+        for (const name of ['fable-advisor', 'scout']) expect(registeredAgents.get(name)!.tools).not.toContain('Edit');
+        expect(await cmd('status')).toMatch(/Fable on call|Fable по вызову/);
+      } finally {
+        files.set(`${DATA}/config.json`, saved);
+        await cmd('reload');
+      }
+    });
+
+    it('offers the advisor only while it is on call, and runs it on Fable then, on the strong model otherwise', async () => {
+      saved = before();
+      try {
+        await setFable({ advisor: false, enabled: false });
+        await startSession('advisor-spawn');
+        expect(await offered('jev-governor:fable-advisor')).toBe(false);
+        expect(await offered('jev-governor:scout')).toBe(true);
+        expect((await spawn('jev-governor:fable-advisor', 'adv-0')).model).toBe('claude-opus-5-5');
+        await setFable({ advisor: true });
+        expect(await offered('jev-governor:fable-advisor')).toBe(true);
+        const seen = await spawn('jev-governor:fable-advisor', 'adv-1', { model: 'claude-sonnet-5-5' });
+        expect(seen).toMatchObject({ model: 'claude-fable-5-2' });
+        const entry = ledgerOf('advisor-spawn').filter((e) => e.kind === 'subagent' && e.agent === 'fable-advisor').at(-1);
+        expect(entry).toMatchObject({ model: 'claude-fable-5-2', effort: 'xhigh' });
+        expect(entry!.reasons.join(' ')).toContain('Fable on call');
+        // The full mode: everything is Fable already, no advisor beside it.
+        await setFable({ enabled: true, helpers: 'fable' });
+        expect(await offered('jev-governor:fable-advisor')).toBe(false);
+        expect(await offered('jev-governor:scout')).toBe(false);
+        // Routed helpers (the default): the main chat is Fable, so still no advisor; the scout is back.
+        await setFable({ enabled: true, helpers: 'routed' });
+        expect(await offered('jev-governor:fable-advisor')).toBe(false);
+        expect(await offered('jev-governor:scout')).toBe(true);
+      } finally {
+        files.set(`${DATA}/config.json`, saved);
+        await cmd('reload');
+      }
+    });
+
+    it('runs the scout on the light model, or on the model the call names', async () => {
+      await startSession('scout-spawn');
+      expect((await spawn('jev-governor:scout', 'sc-1')).model).toBe('claude-haiku-5-5');
+      const entry = ledgerOf('scout-spawn').find((e) => e.kind === 'subagent' && e.agent === 'scout');
+      expect(entry).toMatchObject({ light: true, lightApplied: true, model: 'claude-haiku-5-5', effort: 'medium' });
+      expect((await spawn('jev-governor:scout', 'sc-2', { model: 'claude-sonnet-5-5' })).model).toBe('claude-sonnet-5-5');
+    });
+
+    it('sends the model to the advisor when a check still fails after two different fixes, once', async () => {
+      saved = before();
+      try {
+        await setFable({ advisor: true });
+        await startSession('advisor-fails');
+        const run = (id: string) => tool(id, { tool: 'Bash', command: 'cd /work/app && npm run check 2>&1 | tail -20' }, true);
+        const edit = (id: string) => tool(id, { tool: 'Edit', file_path: '/work/app/src/a.ts', old_string: 'a', new_string: 'b' });
+        expect(notes(await run('f1'))).not.toContain('fable-advisor');
+        // A plain retry is no new fix.
+        expect(notes(await run('f2'))).not.toContain('fable-advisor');
+        await edit('e1');
+        expect(notes(await run('f3'))).not.toContain('fable-advisor');
+        await edit('e2');
+        const third = notes(await run('f4'));
+        expect(third).toContain('`npm run check` has failed 3 times');
+        expect(third).toContain('jev-governor:fable-advisor');
+        await edit('e3');
+        expect(notes(await run('f5'))).not.toContain('fable-advisor');
+        expect(ledgerOf('advisor-fails').filter((e) => e.kind === 'fable-nudge' && String(e.text).startsWith('failure'))).toHaveLength(1);
+        // A My Simple Shell run counts by its exit code; a pass ends the streak.
+        const mss = (id: string, code: number) =>
+          tool(id, { tool: 'mcp__my-simple-shell__start_run', command: 'cargo test', path: '/work/app' }, false, {
+            content: [{ type: 'text', text: JSON.stringify({ logs: ['"exitCode": 0 in a log line'], run: { exitCode: code } }) }],
+          });
+        await mss('m1', 1);
+        await edit('e4');
+        await mss('m2', 2);
+        await edit('e5');
+        expect(notes(await mss('m3', 101))).toContain('`cargo test` has failed 3 times');
+        await mss('m4', 0);
+        await mss('m5', 1);
+        await edit('e6');
+        await mss('m6', 1);
+        await edit('e7');
+        expect(notes(await mss('m7', 1))).toContain('`cargo test` has failed 3 times');
+      } finally {
+        files.set(`${DATA}/config.json`, saved);
+        await cmd('reload');
+      }
+    });
+
+    it('leaves a note on the first tool result of a turn Jev reads as risky, and none after the advisor was asked', async () => {
+      saved = before();
+      try {
+        await setFable({ advisor: true });
+        await startSession('advisor-turn');
+        jevRisky = 0.9;
+        await emit('turn.start', { turnId: 'r1', text: 'перенеси хранение паролей пользователей в новую базу' });
+        const first = notes(await tool('r1-1', { tool: 'Read', file_path: '/work/app/src/auth.ts' }));
+        expect(first).toContain('reads this task as risky');
+        expect(notes(await tool('r1-2', { tool: 'Read', file_path: '/work/app/src/db.ts' }))).not.toContain('risky');
+        // Asked already in this turn: no note.
+        await emit('turn.start', { turnId: 'r2', text: 'смени алгоритм хеширования паролей' });
+        await spawn('jev-governor:fable-advisor', 'adv-r2');
+        expect(notes(await tool('r2-1', { tool: 'Read', file_path: '/work/app/src/hash.ts' }))).not.toContain('risky');
+        // A routine task: no note.
+        jevRisky = 0.1;
+        await emit('turn.start', { turnId: 'r3', text: 'поправь опечатку в README' });
+        expect(notes(await tool('r3-1', { tool: 'Read', file_path: '/work/app/README.md' }))).not.toContain('risky');
+        // Off: no notes at all.
+        await setFable({ advisor: false });
+        jevRisky = 0.9;
+        await emit('turn.start', { turnId: 'r4', text: 'перенеси ключи шифрования в хранилище' });
+        expect(notes(await tool('r4-1', { tool: 'Read', file_path: '/work/app/src/keys.ts' }))).not.toContain('advisor');
+      } finally {
+        jevRisky = riskyBefore;
+        files.set(`${DATA}/config.json`, saved);
+        await cmd('reload');
+      }
+    });
+
+    it('/jevg chat fable:call puts Fable on call in this chat only', async () => {
+      saved = before();
+      try {
+        await setFable({ advisor: false, enabled: false });
+        await startSession('advisor-chat');
+        expect(await cmd('chat fable:call')).toContain('on call in this chat');
+        expect(await offered('jev-governor:fable-advisor')).toBe(true);
+        expect(JSON.parse(files.get(`${DATA}/config.json`)!).fable.advisor).toBe(false);
+        await startSession('advisor-chat-other');
+        expect(await offered('jev-governor:fable-advisor')).toBe(false);
+        await startSession('advisor-chat');
+        expect(await offered('jev-governor:fable-advisor')).toBe(true);
+        expect(await cmd('chat auto')).toContain('as in the settings (off)');
+        expect(await offered('jev-governor:fable-advisor')).toBe(false);
+      } finally {
+        files.set(`${DATA}/config.json`, saved);
+        await cmd('reload');
+      }
+    });
+  });
+
+  describe('parallel work (agents.splitAt, agents.soloEditsAt)', () => {
+    const ledgerOf = (id: string): Record<string, any>[] =>
+      [...files.entries()].filter(([p]) => p.endsWith(`${id}.jsonl`)).flatMap(([, t]) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+    const call = async (id: string, input: Record<string, unknown>): Promise<string> =>
+      ((await emit('tool.call', { tool_use_id: id, ...input }, async () => ({}))).context ?? []).join('\n');
+    const edit = (id: string, agentId?: string) => call(id, { tool: 'Edit', file_path: '/work/app/src/a.ts', old_string: 'a', new_string: 'b', ...(agentId ? { agentId } : {}) });
+
+    it('tells the main chat once after 20 own edits with no subagent, and a subagent at 150 and 450 calls', async () => {
+      await startSession('parallel-solo');
+      await emit('turn.start', { turnId: 'ps-1', text: 'Build the whole billing module with API, UI and tests' });
+      const main: string[] = [];
+      for (let i = 1; i <= 30; i++) main.push(await edit(`pe-${i}`));
+      expect(main.slice(0, 19).join('')).not.toContain('parallel-note');
+      expect(main[19]).toContain('changed files 20 times');
+      expect(main.slice(20).join('')).not.toContain('parallel-note');
+
+      const sub: string[] = [];
+      for (let i = 1; i <= 460; i++) sub.push(await call(`sb-${i}`, { tool: 'Read', file_path: '/work/app/src/a.ts', agentId: 'big-worker' }));
+      expect(sub.map((t, i) => (t.includes('parallel-note') ? i + 1 : 0)).filter(Boolean)).toEqual([150, 450]);
+      expect(sub[149]).toContain('150 tool calls');
+
+      const notes = ledgerOf('parallel-solo').filter((e) => e.kind === 'parallel-note');
+      expect(notes.map((e) => e.scope)).toEqual(['main', 'subagent', 'subagent']);
+    });
+
+    it('refuses every tool call of a subagent past agents.hardStopAt, logged once', async () => {
+      await startSession('hard-stop');
+      await emit('turn.start', { turnId: 'hs-1', text: 'Refactor the whole storage layer' });
+      const denies: (string | undefined)[] = [];
+      for (let i = 1; i <= 455; i++) {
+        const r = await emit('tool.call', { tool_use_id: `hs-${i}`, tool: 'Read', file_path: '/work/app/src/a.ts', agentId: 'runaway' }, async () => ({}));
+        denies.push(r.deny);
+      }
+      expect(denies.slice(0, 450).every((d) => d === undefined)).toBe(true);
+      expect(denies.slice(450).every((d) => typeof d === 'string' && d.includes('Hard budget reached: 450 tool calls'))).toBe(true);
+      const other = await emit('tool.call', { tool_use_id: 'hs-other', tool: 'Read', file_path: '/work/app/src/a.ts', agentId: 'small' }, async () => ({}));
+      expect(other.deny).toBeUndefined();
+      const stops = ledgerOf('hard-stop').filter((e) => e.kind === 'agent-limit' && String(e.text).startsWith('hard stop'));
+      expect(stops.map((e) => e.agentId)).toEqual(['runaway']);
+    });
+
+    it('adds the claim note to a subagent answer that says tests pass after an unchecked edit', async () => {
+      await startSession('claim-check');
+      await emit('turn.start', { turnId: 'cc-1', text: 'Fix the parser bug' });
+      await edit('cc-e1', 'coder');
+      const answer = 'Fixed. All tests pass.';
+      const sub = await emit('turn.complete', { turnId: 'cc-1', agentId: 'coder', answer, reason: 'answer', isAborted: false, durationMs: 1 }, async () => ({ text: answer }));
+      expect(sub.text.startsWith(answer)).toBe(true);
+      expect(sub.text).toContain('<claim-note>');
+      // A loop that edited nothing gets no note.
+      const clean = await emit('turn.complete', { turnId: 'cc-1', agentId: 'reader', answer, reason: 'answer', isAborted: false, durationMs: 1 }, async () => ({ text: answer }));
+      expect(clean.text).toBe(answer);
+      expect(ledgerOf('claim-check').filter((e) => String(e.text).startsWith('claim:')).map((e) => e.agentId)).toEqual(['coder']);
+    });
+
+    it('says nothing to a main chat that spawned a subagent in the turn', async () => {
+      await startSession('parallel-team');
+      await emit('turn.start', { turnId: 'pt-1', text: 'Build the whole billing module with API, UI and tests' });
+      await call('pt-agent', { tool: 'Agent', description: 'API part', prompt: 'build the API' });
+      for (let i = 1; i <= 30; i++) expect(await edit(`pt-${i}`)).not.toContain('parallel-note');
+    });
+
+    it('loops: a test re-run with no edit gets a loop-note and a ledger entry; an edit between clears it; off means silent', async () => {
+      const before = files.get(`${DATA}/config.json`)!;
+      try {
+        await startSession('loop-on');
+        await emit('turn.start', { turnId: 'lo-1', text: 'Fix the failing parser test' });
+        const run = (id: string, agentId?: string) => call(id, { tool: 'Bash', command: 'npm test', ...(agentId ? { agentId } : {}) });
+        expect(await run('lo-a')).not.toContain('loop-note');
+        expect(await run('lo-b')).toContain('<loop-note>');
+        expect(ledgerOf('loop-on').filter((e) => e.kind === 'loop').map((e) => e.scope)).toEqual(['main']);
+        // A subagent has its own guard: the main chat's runs do not count for it.
+        expect(await run('lo-s1', 'sub-1')).not.toContain('loop-note');
+        await edit('lo-e');
+        for (let i = 0; i < 6; i++) await edit(`lo-cool-${i}`);
+        expect(await run('lo-c')).not.toContain('loop-note');
+
+        const config = JSON.parse(before);
+        config.loops = { enabled: false };
+        files.set(`${DATA}/config.json`, JSON.stringify(config));
+        await startSession('loop-off');
+        await emit('turn.start', { turnId: 'lf-1', text: 'Fix the failing parser test' });
+        for (let i = 0; i < 4; i++) expect(await run(`lf-${i}`)).not.toContain('loop-note');
+        expect(ledgerOf('loop-off').filter((e) => e.kind === 'loop')).toHaveLength(0);
+      } finally {
+        files.set(`${DATA}/config.json`, before);
+      }
+    });
+
+    it('contractors.executors: the mode goes to Corpags and the stand-in runs on the model and effort of its marker; nothing by default', async () => {
+      const before = files.get(`${DATA}/config.json`)!;
+      const marker = (model: string, effort: string, mode: string): string =>
+        `<stand-in contractor="codex" for="gpt-6.2-sol" executors="${mode}" model="${model}" effort="${effort}"/>\nWrite the parser.`;
+      const sent = async (id: string): Promise<unknown> => {
+        let seen: unknown = 'unset';
+        await emit('tool.call', { tool_use_id: id, tool: 'mcp__corpags__delegate', contractor: 'codex', task: 't', cwd: '/work/app' }, async (x: { executors?: unknown }) => {
+          seen = x.executors;
+          return { result: 'ok' };
+        });
+        return seen;
+      };
+      const run = async (agentId: string, prompt: string): Promise<{ model: unknown; step: { model: string; effort: unknown } }> => {
+        let model: unknown;
+        await emit('agent.spawn', { subagentType: 'general-purpose', description: 'Parser', prompt, parentModel: 'claude-opus-5-5' }, async (x: any) => {
+          model = x.model;
+          return { agentId, model: x.model ?? x.parentModel };
+        });
+        let step = { model: '', effort: undefined as unknown };
+        const it = handlers.get('turn.step')![0]!($, { turnId: `t-${agentId}`, agentId, model: String(model ?? 'claude-opus-5-5'), effort: 'medium' }, async function* (x: any) {
+          step = { model: x.model, effort: x.effort };
+          yield x;
+        });
+        for await (const _ of it as AsyncIterable<unknown>) {
+          // drain
+        }
+        return { model, step };
+      };
+      try {
+        await startSession('executors-off');
+        expect(await sent('ex-0')).toBeUndefined();
+        const config = JSON.parse(before);
+        config.contractors = { ...(config.contractors ?? {}), executors: 'claude' };
+        files.set(`${DATA}/config.json`, JSON.stringify(config));
+        await startSession('executors-claude');
+        // Corpags reads the same mode in the settings file: nothing more to send.
+        expect(await sent('ex-1')).toBeUndefined();
+        expect(await run('ex-a1', marker('opus', 'high', 'claude'))).toEqual({ model: 'claude-opus-5-5', step: { model: 'claude-opus-5-5', effort: 'high' } });
+        expect(await run('ex-a2', marker('sonnet', 'medium', 'claude'))).toEqual({ model: 'claude-sonnet-5-5', step: { model: 'claude-sonnet-5-5', effort: 'medium' } });
+        expect(ledgerOf('executors-claude').filter((e) => e.kind === 'subagent').at(-1)!.reasons[0]).toContain('stands in for codex (gpt-6.2-sol)');
+
+        // Fable stand-ins come with Fable-pinned helpers (`fable.helpers: 'fable'`).
+        config.fable = { enabled: true, model: 'claude-fable-5-2', helpers: 'fable' };
+        // The settings' minimum effort still holds: `low` needs it at low.
+        config.router = { ...(config.router ?? {}), minEffort: 'low' };
+        files.set(`${DATA}/config.json`, JSON.stringify(config));
+        await startSession('executors-fable');
+        expect(await run('ex-a3', marker('fable', 'high', 'fable'))).toEqual({ model: 'claude-fable-5-2', step: { model: 'claude-fable-5-2', effort: 'high' } });
+        expect(await run('ex-a4', marker('fable', 'low', 'fable'))).toMatchObject({ model: 'claude-fable-5-2', step: { model: 'claude-fable-5-2', effort: 'low' } });
+
+        // A chat's own choice: the settings say the providers, so Corpags is told with the call.
+        files.set(`${DATA}/config.json`, JSON.stringify({ ...JSON.parse(before), fable: { ...(JSON.parse(before).fable ?? {}), helpers: 'fable' } }));
+        await startSession('executors-chat');
+        const cmd = async (args: string): Promise<string> => (await emit('command.run', { command: 'jevg', args }, async () => ({ text: '' }))).text;
+        expect(await cmd('chat contractors claude')).toContain('contractors: Claude subagents in this chat');
+        expect(await sent('ex-2')).toBe('claude');
+        expect(await cmd('chat fable')).toContain('contractors: Fable subagents');
+        expect(await sent('ex-3')).toBe('fable');
+        await cmd('chat auto');
+        expect(await cmd('chat contractors auto')).toContain('contractors: agents of other providers');
+        expect(await sent('ex-4')).toBeUndefined();
+        // Routed helpers (the default): the chat's Fable mode has Claude subagents play the contractors.
+        files.set(`${DATA}/config.json`, before);
+        await startSession('executors-routed');
+        expect(await cmd('chat fable')).toContain('contractors: Claude subagents');
+        expect(await sent('ex-5')).toBe('claude');
+        await cmd('chat auto');
+        expect(await sent('ex-6')).toBeUndefined();
+      } finally {
+        files.set(`${DATA}/config.json`, before);
+      }
+    });
+
+    it('contractors.pipeline: the recipe in the Agent description and one note at the third code edit, only while on', async () => {
+      const before = files.get(`${DATA}/config.json`)!;
+      const describe = async (): Promise<string> =>
+        (await emit('tool.describe', { tool: 'Agent', description: 'Launch a new agent.', provider: { plugin: 'engine', tier: 'core' } }, async (x: { description: string }) => ({ description: x.description }))).description;
+      try {
+        await startSession('pipeline-off');
+        expect(await describe()).not.toContain('Contractor pipeline');
+        await emit('turn.start', { turnId: 'po-1', text: 'Write the cron parser module' });
+        for (let i = 1; i <= 5; i++) expect(await edit(`po-${i}`)).not.toContain('contractor-note');
+        let offModel: unknown = 'unset';
+        await emit('tool.call', { tool_use_id: 'po-vibe', tool: 'mcp__corpags__delegate', contractor: 'vibe', task: 't', cwd: '/work/app' }, async (x: { model?: unknown }) => {
+          offModel = x.model;
+          return { result: 'Delegation `o1` to Mistral Vibe: done in 1 min (mode write)' };
+        });
+        expect(offModel).toBeUndefined();
+
+        const config = JSON.parse(before);
+        config.contractors = { pipeline: true };
+        files.set(`${DATA}/config.json`, JSON.stringify(config));
+        await startSession('pipeline-on');
+        const guide = await describe();
+        expect(guide).toContain('Contractor pipeline (on in the jev-governor settings)');
+        expect(guide.match(/Contractor pipeline \(on/g)).toHaveLength(1);
+        await emit('turn.start', { turnId: 'pn-1', text: 'Write the cron parser module' });
+        expect(await call('pn-doc', { tool: 'Write', file_path: '/work/app/README.md', content: 'x' })).not.toContain('contractor-note');
+        const notes: string[] = [];
+        for (let i = 1; i <= 6; i++) notes.push(await edit(`pn-${i}`));
+        expect(notes.map((t, i) => (t.includes('contractor-note') ? i + 1 : 0)).filter(Boolean)).toEqual([3]);
+        expect(ledgerOf('pipeline-on').filter((e) => e.kind === 'parallel-note' && String(e.text).startsWith('pipeline:'))).toHaveLength(1);
+
+        await emit('turn.start', { turnId: 'pn-2', text: 'Now the scheduler module' });
+        await call('pn-del', { tool: 'mcp__corpags__delegate', contractor: 'vibe', task: 'write it', cwd: '/work/app' });
+        for (let i = 1; i <= 5; i++) expect(await edit(`pd-${i}`)).not.toContain('contractor-note');
+
+        // Vibe's model: DeepSeek for a new module and its fix round, GLM for the third round, DeepSeek for the next module.
+        const sent: string[] = [];
+        const vibe = async (id: string, previous?: string): Promise<string> =>
+          ((await emit('tool.call', { tool_use_id: `v-${id}`, tool: 'mcp__corpags__delegate', contractor: 'vibe', task: 't', cwd: '/work/app', ...(previous ? { previous } : {}) }, async (x: { model?: string }) => {
+            sent.push(String(x.model));
+            return { result: `Delegation \`${id}\` to Mistral Vibe: done in 3 min (mode write)` };
+          })).context ?? []).join('\n');
+        await vibe('m1');
+        await vibe('m2', 'm1');
+        const third = await vibe('m3', 'm2');
+        await vibe('n1');
+        expect(sent).toEqual(['deepseek-v4-1-flash-1017', 'deepseek-v4-1-flash-1017', 'zai-glm-5-3', 'deepseek-v4-1-flash-1017']);
+        expect(third).toContain('ran this round on zai-glm-5-3');
+
+        // Limits: a Corpags result showing every contractor out sends the work to Claude alone, said once; back again said once.
+        const limits = async (id: string, text: string): Promise<string> =>
+          ((await emit('tool.call', { tool_use_id: id, tool: 'mcp__corpags__limits' }, async () => ({ result: text }))).context ?? []).join('\n');
+        const out = '- ChatGPT / Codex [limit]: 5 hours 100%, resets in 3 h 0 min\n- Mistral Vibe [limit]: this month 100%, resets in 40 h 0 min\n- Grok (xAI) [limit]: runs hit the limit\n';
+        const first = await limits('lim-1', out);
+        expect(first).toContain('runs on our Claude limits alone');
+        expect(first).toContain('code by a Haiku subagent');
+        expect(await limits('lim-2', out)).not.toContain('contractor-note');
+        expect(await limits('lim-3', out.replaceAll('[limit]', '[ok]'))).toContain('has limit again');
+      } finally {
+        files.set(`${DATA}/config.json`, before);
+        await emit('command.run', { command: 'jevg', args: 'reload' }, async () => ({ text: '' }));
+      }
+    });
+  });
 });

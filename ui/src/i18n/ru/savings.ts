@@ -63,8 +63,8 @@ export default {
   'Totals': 'Итоги',
   'Cost breakdown': 'Из чего состоит расход',
   'How it is calculated': 'Как считается',
-  'This is the API dollar equivalent at Anthropic’s list prices: Opus 5.5 is $4 / $20 per million input and output tokens, Sonnet 5.5 is $2 / $10, cache read is $0.20, cache write is 1.25× (5 minutes) or 2× (1 hour) of the input price. Subscription limits are used up in proportion to the same tokens, so dollars also show the limit savings well.':
-    'Это эквивалент в долларах API по прайс-листу Anthropic: Opus 5.5 — $4 / $20 за миллион токенов на входе и выходе, Sonnet 5.5 — $2 / $10, чтение кэша — $0.20, запись в кэш — 1.25× (5 минут) или 2× (1 час) от входной цены. Лимиты подписки расходуются пропорционально тем же токенам, поэтому доллары хорошо показывают и экономию лимитов.',
+  'This is the API dollar equivalent at Anthropic’s list prices: Opus 5.5 is $4 / $20 per million input and output tokens, Sonnet 5.5 is $2 / $10, cache read is $0.20 ($0.10 on Sonnet), cache write is 1.25× (5 minutes) or 2× (1 hour) of the input price. Subscription limits are used up in proportion to the same tokens, so dollars also show the limit savings well.':
+    'Это эквивалент в долларах API по прайс-листу Anthropic: Opus 5.5 — $4 / $20 за миллион токенов на входе и выходе, Sonnet 5.5 — $2 / $10, чтение кэша — $0.20 (у Sonnet $0.10), запись в кэш — 1.25× (5 минут) или 2× (1 час) от входной цены. Лимиты подписки расходуются пропорционально тем же токенам, поэтому доллары хорошо показывают и экономию лимитов.',
   'Model and effort are not counted.': 'Модель и усилие не считаются.',
   'Which model and effort a turn ran on is taken as given: you could have chosen them yourself, so the choice is neither a saving nor a cost. Every amount below is priced on the model that actually did the work; the models and efforts are shown apart, for orientation.':
     'На какой модели и с каким усилием шёл ход — данность: их можно было выбрать и самому, поэтому выбор не экономия и не расход. Все суммы ниже считаются по цене модели, которая реально работала; модели и усилие показаны отдельно, для ориентира.',

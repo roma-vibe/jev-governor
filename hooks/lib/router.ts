@@ -72,9 +72,14 @@ const RISKY: JevQuestions = {
   },
 };
 
-/** The one model everything runs on in Fable mode (`fable.enabled`); undefined when the mode is off. */
-export function fixedModel(config: GovernorConfig): string | undefined {
-  return config.fable.enabled ? config.fable.model : undefined;
+/**
+ * The one model Fable mode (`fable.enabled`) pins; undefined when the mode is off. The main chat,
+ * its forks and the handoff brief are always pinned; an ordinary subagent (`forSubagent`) only
+ * with `fable.helpers: 'fable'`, otherwise it is routed as without the mode.
+ */
+export function fixedModel(config: GovernorConfig, forSubagent = false): string | undefined {
+  if (!config.fable.enabled) return undefined;
+  return forSubagent && config.fable.helpers !== 'fable' ? undefined : config.fable.model;
 }
 
 /** `effortOnly` (Fable mode): the model is fixed, so the tier is not asked. */
@@ -259,7 +264,16 @@ export type Decision = {
   reasons: string[];
   /** A subagent that may run on the light model (read-only, easy task, medium effort or less). */
   light?: boolean;
+  /**
+   * Main chat, `router.mainUpgradeRiskyOnly` on: the turn would have moved up to the strong model
+   * on a warm cache under the old rule but stayed, so the model gets `LADDER_HINT` (model ladder).
+   */
+  ladderHint?: boolean;
 };
+
+/** The note the model gets on a turn with `ladderHint`: stay on this model, hand the hard piece down. */
+export const LADDER_HINT =
+  '<ladder-note>This turn looks hard. Stay on this model and hand the hard piece to an Opus subagent (Agent with model "opus") with a precise brief, or write a spec and tests first and send the code down the contractor ladder; switching this chat\'s model now would throw away its prompt cache.</ladder-note>';
 
 export type MainContext = {
   currentTier: Tier;
@@ -338,12 +352,19 @@ export function decideMain(signals: Signals, ctx: MainContext, config: GovernorC
   const settling = !ctx.freeSwitch && ctx.turnsSinceSwitch !== undefined && ctx.turnsSinceSwitch < r.settleTurns;
   const settled = `switched ${ctx.turnsSinceSwitch} turn(s) ago, settling for ${r.settleTurns}`;
   let tier: Tier = ctx.currentTier;
+  let ladderHint = false;
 
   if (ctx.currentTier === 'standard') {
     const up = UPGRADE_PENALTY[ctx.pressure];
-    if (signals.pStrong >= r.forceUpgradeAt + up || (risky && signals.pStrong >= r.upgradeAt)) {
+    // Model ladder: a warm cache is not thrown away for a turn that is merely hard; only a risky one moves.
+    const riskyOnly = r.mainUpgradeRiskyOnly && !cheap;
+    const forced = signals.pStrong >= r.forceUpgradeAt + up;
+    if ((forced && !riskyOnly) || (risky && signals.pStrong >= r.upgradeAt)) {
       tier = 'strong';
       reasons.push(`upgrade: P(opus)=${signals.pStrong.toFixed(2)}${risky ? ', risky' : ''} (${where})`);
+    } else if (forced && riskyOnly && !risky) {
+      ladderHint = true;
+      reasons.push(`kept sonnet: P(opus)=${signals.pStrong.toFixed(2)} but not risky, model ladder (${where})`);
     } else if (cheap && (signals.pStrong >= r.upgradeAt + up || risky)) {
       if (settling && !risky) {
         reasons.push(`kept sonnet: P(opus)=${signals.pStrong.toFixed(2)}, ${settled}`);
@@ -383,7 +404,7 @@ export function decideMain(signals: Signals, ctx: MainContext, config: GovernorC
       reasons.push(`kept opus: P(sonnet)=${pStandard.toFixed(2)} < ${(r.downgradeAt - down).toFixed(2)}`);
     }
   }
-  return { tier, effort, switched: tier !== ctx.currentTier, reasons };
+  return { tier, effort, switched: tier !== ctx.currentTier, reasons, ...(ladderHint ? { ladderHint: true } : {}) };
 }
 
 export type SubagentContext = {
@@ -414,15 +435,17 @@ export function decideSubagent(
 ): Decision {
   const r = config.router;
   const reasons: string[] = [];
-  const effort = ctx.pinnedEffort ?? chooseEffort(signals, ctx.pressure, config, reasons);
+  const chosen = ctx.pinnedEffort ?? chooseEffort(signals, ctx.pressure, config, reasons);
   if (ctx.pinnedEffort) reasons.push('effort pinned by agent');
-  // Fable mode: the tier is a placeholder (nothing reads a model from it), no light model.
-  if (config.fable.enabled) {
+  // Fable mode: its maximum holds for every subagent, routed or pinned.
+  const effort = capEffort(chosen, config) as Effort;
+  if (effort !== chosen) reasons.push(`effort ${chosen} → ${effort}: the mode's maximum`);
+  // Fable mode with pinned helpers: the tier is a placeholder (nothing reads a model from it), no light model.
+  if (fixedModel(config, true) !== undefined) {
     reasons.push('Fable mode: model fixed, effort only');
-    const capped = capEffort(effort, config) as Effort;
-    if (capped !== effort) reasons.push(`effort ${effort} → ${capped}: the mode's maximum`);
-    return { tier: ctx.pinnedTier ?? 'strong', effort: capped, switched: false, reasons };
+    return { tier: ctx.pinnedTier ?? 'strong', effort, switched: false, reasons };
   }
+  if (config.fable.enabled) reasons.push('Fable mode: helpers routed');
   let tier: Tier;
   let light = false;
   if (ctx.pinnedTier) {
@@ -448,7 +471,39 @@ export function decideSubagent(
   return { tier, effort, switched: false, reasons, ...(light ? { light } : {}) };
 }
 
-/** Which tier a model id belongs to; undefined for models outside both tiers. */
+/** Which half of a comparison a task falls in: stable for the same text, about even over many. */
+export function abHalf(key: string): 0 | 1 {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 16777619);
+  return ((h >>> 0) % 2) as 0 | 1;
+}
+
+export type EffortCap = { group: 'capped' | 'control'; from: Effort; to: Effort };
+
+/**
+ * `router.subagentEffortCap`: a subagent's effort above `subagentMaxEffort` is lowered to it.
+ * Over 10–19 November 62% of Opus subagents ran at xhigh by Jev's own estimate and output had
+ * grown to a third of what subagents cost. Never for a risky task, never for an effort the agent's
+ * own definition pins. `ab`: the half of the tasks `key` puts in the capped group is lowered and
+ * the other half is left as chosen and marked `control`, so the two can be compared in the ledger.
+ * A capped subagent that then fails tool calls is still escalated as any other.
+ */
+export function capSubagentEffort(decision: Decision, about: { risky: number; pinned: boolean; key: string }, config: GovernorConfig): { decision: Decision; cap?: EffortCap } {
+  const r = config.router;
+  if (r.subagentEffortCap === 'off' || about.pinned || decision.keepEffort) return { decision };
+  const max = effortIndex(r.subagentMaxEffort);
+  if (effortIndex(decision.effort) <= max) return { decision };
+  if (about.risky >= r.riskyAt) return { decision: { ...decision, reasons: [...decision.reasons, `effort ${decision.effort} kept: risky task, no subagent cap`] } };
+  const to = EFFORTS[max]!;
+  if (r.subagentEffortCap === 'ab' && abHalf(about.key) === 0) {
+    return { decision: { ...decision, reasons: [...decision.reasons, `effort cap A/B: control, ${decision.effort} kept`] }, cap: { group: 'control', from: decision.effort, to: decision.effort } };
+  }
+  return {
+    decision: { ...decision, effort: to, reasons: [...decision.reasons, `effort ${decision.effort} → ${to}: subagent cap${r.subagentEffortCap === 'ab' ? ' (A/B: capped)' : ''}`] },
+    cap: { group: 'capped', from: decision.effort, to },
+  };
+}
+
 /**
  * Jev unreachable and no earlier decision to keep: the model stays as it is
  * (a switch nobody weighed would rewrite the cache), but the effort is
@@ -467,6 +522,7 @@ export function looksLikeReading(description: string): boolean {
   return READING_TASK.test(description);
 }
 
+/** Which tier a model id belongs to; undefined for models outside both tiers. */
 export function tierOf(model: string, config: GovernorConfig): Tier | undefined {
   const m = model.toLowerCase();
   if (m === config.models.strong.toLowerCase() || m.includes('opus')) return 'strong';

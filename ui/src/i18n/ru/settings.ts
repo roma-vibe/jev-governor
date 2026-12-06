@@ -23,6 +23,22 @@ export default {
   'One path per line. In these projects the mod sends nothing to Jev (OpenRouter): no model and effort choice, no compaction or trimming through Jev, no turn selection for the capsule. For third-party or work code. In other projects secrets (keys, tokens, passwords) are replaced with [secret] before sending anyway, but code and paths go out as they are.':
     'По одному пути на строку. В этих проектах мод ничего не отправляет в Jev (OpenRouter): нет выбора модели и effort, нет сжатия и обрезки через Jev, нет отбора ходов для капсулы. Для чужого или рабочего кода. В остальных проектах секреты (ключи, токены, пароли) и так заменяются на [secret] перед отправкой, но код и пути уходят как есть.',
   'Codex is coming in the next version.': 'Codex — в следующей версии.',
+  'Contractor pipeline for code': 'Конвейер подрядчиков для кода',
+  'On: code with a clear spec goes to the contractors of other providers (Mistral Vibe on DeepSeek, then Grok) behind a test gate. Haiku or Codex Sol writes the unit tests, the contractor writes code that must pass them, the lead runs the tests, one cheap review (Haiku or Sol) checks the passing code against the spec, and every failure or finding goes back to the contractor; Vibe runs a new module on DeepSeek and switches itself to GLM after two failed DeepSeek rounds (the next module starts on DeepSeek again); then Grok, then Codex Sol. A contractor at its plan limit is skipped until it resets; with all of them out the pipeline runs on Claude alone: Sonnet tests, Haiku code, Sonnet review. Measured on two hard specs: every run ended at 100% of hidden tests for about $0.2-0.3 instead of $0.77 with Opus alone, Claude spending only on the tests and the review. Needs Corpags with its contractors.':
+    'Включено: код с понятным заданием пишут подрядчики других провайдеров (Mistral Vibe на DeepSeek, затем Grok), а пропускают его только тесты. Юнит-тесты пишет Haiku или Codex Sol, подрядчик пишет код, который должен их пройти, ведущий запускает тесты, а одно дешёвое ревью (Haiku или Sol) сверяет прошедший код с заданием. Каждая ошибка или замечание возвращается подрядчику; Vibe начинает каждый новый модуль на DeepSeek и сам переходит на GLM после двух неудачных кругов DeepSeek (следующий модуль снова на DeepSeek); дальше Grok, затем Codex Sol. Подрядчик, у которого кончился лимит, пропускается до сброса; если лимиты кончились у всех, конвейер работает только на Claude: тесты Sonnet, код Haiku, ревью Sonnet. На двух сложных заданиях все прогоны дошли до 100% скрытых проверок за $0,2–0,3 вместо $0,77 у одного Opus, а Claude тратился только на тесты и ревью. Нужен Corpags с подрядчиками.',
+  'Reminder after code edits': 'Напоминание после правок кода',
+  'While the pipeline is on: after this many code edits the main chat makes itself in one task, it is reminded once to hand the rest to the contractors. 0 means no reminder.':
+    'Пока конвейер включён: после стольких правок кода, сделанных основным чатом самостоятельно в одной задаче, ему один раз напоминают передать остальное подрядчикам. 0 — без напоминания.',
+  Contractors: 'Подрядчики',
+  'Other providers': 'Другие провайдеры',
+  'Claude only': 'Только Claude',
+  'Contractors: Claude agents do their work, the other providers are off. From the next turn.':
+    'Подрядчики: их работу делают агенты Claude, другие провайдеры выключены. Со следующего хода.',
+  'Contractors: the other providers work again. From the next turn.': 'Подрядчики: другие провайдеры снова работают. Со следующего хода.',
+  'Fable is always on, so Fable agents do the contractors’ work: low effort for simple work, up to extra high for the hardest. The other providers are off until Fable mode is off.':
+    'Режим Fable включён, поэтому работу подрядчиков делают агенты Fable: низкое усилие для простого, до очень высокого для самого сложного. Другие провайдеры выключены, пока включён режим Fable.',
+  'Who does the work your corporation gives to contractors. Other providers: Codex, Vibe, Grok and the free models. Claude only: Claude agents on your subscription do the same work, Haiku for the simplest, then Sonnet, Opus for the hardest; the other providers are off.':
+    'Кто делает работу, которую корпорация отдаёт подрядчикам. Другие провайдеры: Codex, Vibe, Grok и бесплатные модели. Только Claude: ту же работу делают агенты Claude по вашей подписке: Haiku самое простое, дальше Sonnet, Opus самое сложное; другие провайдеры выключены.',
   'Fable mode': 'Режим Fable',
   on: 'включён',
   'Everything runs on {model}: the main chat and every subagent. Jev no longer chooses between models and picks only the effort for each task and agent. Sonnet/Opus switching, the light model and roles rest while the mode is on; compaction, trimming and memory work as before.':
@@ -30,6 +46,14 @@ export default {
   'Other effort bounds and another model id': 'Другие границы усилия и другой идентификатор модели',
   'Fable mode is on: everything runs on {model}. The mod will pick it up on the next turn.': 'Режим Fable включён: всё идёт на {model}. Мод подхватит его со следующего хода.',
   'Fable mode is off. The mod chooses between the models again.': 'Режим Fable выключен. Мод снова выбирает между моделями.',
+  Never: 'Никогда',
+  'On call': 'По вызову',
+  Always: 'Всегда',
+  'on call': 'по вызову',
+  'Fable on call: the models stay as routed, and the {model} advisor is called at the key moments. From the next turn.':
+    'Fable по вызову: модели остаются как их выбирает Jev, а советника {model} зовут в ключевые моменты. Со следующего хода.',
+  'On call: the models stay as Jev routes them, and {model} is a read-only advisor the model calls at the key moments: before a consequential plan locks, when the same check still fails after two different fixes, before a risky change is called done. The mod reminds it when Jev reads a task as risky or a check keeps failing. No cap; the calls are in the journal. Always: every turn and subagent runs on {model}.':
+    'По вызову: модели остаются как их выбирает Jev, а {model} — советник только для чтения, которого модель зовёт в ключевые моменты: перед тем как зафиксировать важный план, когда одна и та же проверка падает после двух разных исправлений, перед тем как назвать рискованное изменение готовым. Мод напоминает, когда Jev считает задачу рискованной или проверка продолжает падать. Без лимита; вызовы видны в журнале. Всегда: каждый ход и каждый субагент идут на {model}.',
   'Maximum effort in this mode': 'Максимальное усилие в этом режиме',
   'No request goes above this level while the mode is on: not Jev’s choice, not the raise after tool errors, not a specialist’s own effort, not the effort set in the chat. “max” sets no limit.':
     'Пока режим включён, ни один запрос не идёт выше этого уровня: ни выбор Jev, ни повышение после ошибок инструментов, ни собственное усилие специалиста, ни усилие, заданное в чате. «max» — без ограничения.',
@@ -124,8 +148,8 @@ export default {
   'Shadow (only record what it would choose)': 'Наблюдение (только записывать, что выбрал бы)',
   'On': 'Включена',
   'Off': 'Выключена',
-  'Read-only subagents with an easy task (search, listing, reading files) can run on Haiku 5.5: under a 100K-token prompt it costs a twentieth of Sonnet (cache reads $0.01 against $0.20 per million), above that a quarter, and reading is where subagents spend. It never applies to subagents that can edit, to risky tasks, or to ones that need reasoning. If the task grows (many steps) or tools keep failing, the subagent moves to the standard model.':
-    'Субагенты, которые только читают и получили простую задачу (поиск, список, чтение файлов), могут работать на Haiku 5.5: при промпте до 100K токенов она в 20 раз дешевле Sonnet (чтение кэша $0.01 против $0.20 за миллион), выше — в 4 раза, а субагенты тратят именно на чтение. Не применяется к субагентам, которые могут править файлы, к рискованным задачам и к тем, где нужны рассуждения. Если задача разрастается (много шагов) или инструменты падают, субагент переходит на стандартную модель.',
+  'Read-only subagents with an easy task (search, listing, reading files) can run on Haiku 5.5: under a 100K-token prompt its cache reads cost a tenth of Sonnet’s ($0.01 against $0.10 per million) and its input and output a twentieth; above that, half and a quarter. Reading is where subagents spend. It never applies to subagents that can edit, to risky tasks, or to ones that need reasoning. If the task grows (many steps) or tools keep failing, the subagent moves to the standard model.':
+    'Субагенты, которые только читают и получили простую задачу (поиск, список, чтение файлов), могут работать на Haiku 5.5: при промпте до 100K токенов чтение кэша у неё в 10 раз дешевле, чем у Sonnet ($0.01 против $0.10 за миллион), а вход и выход — в 20 раз; выше 100K — в 2 и в 4 раза. Субагенты тратят именно на чтение. Не применяется к субагентам, которые могут править файлы, к рискованным задачам и к тем, где нужны рассуждения. Если задача разрастается (много шагов) или инструменты падают, субагент переходит на стандартную модель.',
   'Light model: Opus probability below': 'Лёгкая модель: вероятность Opus ниже',
   'A subagent goes to the light model only when the probability that it needs Opus is below this.':
     'Субагент уходит на лёгкую модель, только если вероятность, что ему нужен Opus, ниже этого значения.',
@@ -262,6 +286,14 @@ export default {
   'If you came back after a pause longer than the cache lifetime and the context is at least this size, the next turn will write all of it again. The mod will suggest /jevg fresh: continue in the same window with a clean chat and a capsule. Off by default (0): after a pause the mod first compacts the chat itself (“Compact when the cache expired during a pause”).':
     'Если вы вернулись после паузы дольше жизни кэша, а контекст не меньше этого размера, следующий ход заново запишет его целиком. Мод подскажет /jevg fresh: продолжить в этом же окне с чистым чатом и капсулой. По умолчанию выключено (0): после паузы мод сначала сам сжимает чат («Сжимать, когда кэш истёк во время паузы»).',
   'Keep capsules': 'Хранить капсулы',
+  'Clear the chat by itself on a new task after a pause': 'Сама очищать чат при новой задаче после паузы',
+  'When you come back after a pause longer than the cache lifetime to a large chat and Jev sees a new task, the mod does /jevg fresh itself: it holds your message, makes a capsule, clears the chat and sends the message with the capsule. The next turn would have rewritten the whole context anyway. Messages with attachments, commands and short follow-ups are never held.':
+    'Когда вы возвращаетесь после паузы дольше жизни кэша в большой чат и Jev видит новую задачу, мод сам делает /jevg fresh: придерживает ваше сообщение, собирает капсулу, очищает чат и отправляет сообщение вместе с капсулой. Следующий ход всё равно заново записал бы весь контекст. Сообщения с вложениями, команды и короткие «да, дальше» не придерживаются.',
+  'Clear by itself at context from': 'Очищать самому при контексте от',
+  'Smaller chats are left as they are.': 'Чаты меньше этого размера не трогаются.',
+  'Jev confidence to clear by itself': 'Уверенность Jev для автоочистки',
+  'The “new task” probability at which the chat is cleared by itself. Higher means fewer wrong clears and more missed ones.':
+    'Вероятность «новая задача», при которой чат очищается сам. Выше — меньше ошибочных очисток, но больше пропущенных.',
   'days': 'дней',
   'Capsules are stored in ~/.claude/jev-governor/handoffs/.': 'Капсулы лежат в ~/.claude/jev-governor/handoffs/.',
   'Trimming large outputs': 'Обрезка больших выводов',

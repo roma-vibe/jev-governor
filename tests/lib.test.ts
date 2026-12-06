@@ -59,6 +59,14 @@ describe('config', () => {
     expect(c.jev.timeoutMs).toBe(2500);
     expect(c.models.strong).toBe('claude-opus-5-5');
   });
+
+  it('pins mcp-recipes and reads its catalog by default; an empty path turns the marks off', () => {
+    expect(resolveConfig({}).tools.mcpPinned).toContain('mcp-recipes');
+    expect(resolveConfig({}).tools.mcpRecipes).toBe('~/Documents/mcp-recipes/servers/catalog.json');
+    expect(resolveConfig({ tools: { mcpRecipes: '' } }).tools.mcpRecipes).toBe('');
+    expect(resolveConfig({ tools: { mcpRecipes: ' /x/catalog.json ' } }).tools.mcpRecipes).toBe('/x/catalog.json');
+    expect(resolveConfig({ tools: { mcpRecipes: 3 } }).tools.mcpRecipes).toBe('~/Documents/mcp-recipes/servers/catalog.json');
+  });
 });
 
 describe('shadow mode', () => {

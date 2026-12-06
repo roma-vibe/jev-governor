@@ -15,7 +15,7 @@
 import { factType, isSessionNote, type MnemaFact } from './mnema.ts';
 
 /** One line of the notes block. */
-export type Note = { text: string; type?: string; id?: string; date?: string };
+export type Note = { text: string; type?: string; id?: string; date?: string; /** A standing rule of the person's (pinned or core): shown in every chat, outside the count of the other notes. */ always?: true };
 
 /** What a recall found, by layer. */
 export type Layers = {
@@ -41,20 +41,42 @@ const weight = (f: MnemaFact): number => (f.pinned ? 3 : 0) + (f.importance?.lev
 const ABOUT_PERSON = new Set(['preference', 'convention', 'context']);
 const aboutPerson = (f: MnemaFact): boolean => f.status === 'active' && !isSessionNote(f) && ABOUT_PERSON.has(factType(f) ?? '');
 
+/** What is pinned or marked core about the person: a rule they set, wanted in every chat whatever the task. */
+const isAlways = (f: MnemaFact): boolean => f.pinned || f.importance?.level === 'core';
+
+/** Most always-shown notes; past this the oldest give way (a memory with more pinned rules than this needs pruning by its owner). */
+export const ALWAYS_MAX = 12;
+
 /**
- * The person's notes a chat gets: what is pinned or marked important about them always, then
- * what the task brought up, then their other preferences, newest first; `max` in all.
+ * The person's notes a chat gets. What is pinned or marked core always comes (up to ALWAYS_MAX)
+ * and does not use up `max`: with six places in all, five pinned rules left one place for the rest,
+ * and a seventh rule would have pushed another one out unseen. Then at most `max` more: the best
+ * half of what the task brought up, what is marked high (newest first), the rest of what the task
+ * brought up, then their other preferences. The task's notes go first but only half the places,
+ * since a recall always returns something, however little it has to do with the task.
+ * `max` 0: none at all.
  */
 export function personalNotes(all: readonly MnemaFact[], recalled: readonly MnemaFact[], max: number): Note[] {
+  if (max <= 0) return [];
   const about = all.filter(aboutPerson);
-  const core = about.filter((f) => weight(f) > 0).sort((a, b) => weight(b) - weight(a));
-  const rest = about.filter((f) => weight(f) === 0).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const out: MnemaFact[] = [];
-  for (const f of [...core, ...recalled.filter(aboutPerson), ...rest]) {
-    if (out.length >= max) break;
-    if (!out.some((o) => o.id === f.id)) out.push(f);
+  const newest = (a: MnemaFact, b: MnemaFact): number => b.updatedAt.localeCompare(a.updatedAt);
+  const always = about
+    .filter(isAlways)
+    .sort((a, b) => weight(b) - weight(a) || newest(a, b))
+    .slice(0, ALWAYS_MAX);
+  const high = about.filter((f) => !isAlways(f) && weight(f) > 0).sort(newest);
+  const rest = about.filter((f) => weight(f) === 0).sort(newest);
+  const asked = recalled.filter(aboutPerson);
+  const first = Math.ceil(max / 2);
+  const out: MnemaFact[] = [...always];
+  let extra = 0;
+  for (const f of [...asked.slice(0, first), ...high, ...asked.slice(first), ...rest]) {
+    if (extra >= max) break;
+    if (out.some((o) => o.id === f.id)) continue;
+    out.push(f);
+    extra++;
   }
-  return out.map((f) => note(f));
+  return out.map((f) => ({ ...note(f), ...(always.includes(f) ? { always: true as const } : {}) }));
 }
 
 /** The project's notes for a task, as the service ranked them, without the chats' own notes; repeats across aliases dropped. */
@@ -113,24 +135,40 @@ export function memoryBlock(layers: Layers, options: BlockOptions): Block | unde
     for (const n of notes) {
       if (body.length >= cap || total + body.length >= options.maxFacts) break;
       const line = `- ${n.date ? `${n.date}: ` : n.type ? `[${n.type}] ` : ''}${n.text}${id(n.id)}`;
-      if (used + line.length + 1 + (body.length === 0 ? title.length + 1 : 0) > options.maxChars) break;
-      if (body.length === 0) used += title.length + 1;
+      const head = body.length === 0 && title ? title.length + 1 : 0;
+      if (used + line.length + 1 + head > options.maxChars) break;
+      used += head;
       body.push(line);
       used += line.length + 1;
     }
     if (body.length === 0) return;
-    lines.push(title, ...body);
+    lines.push(...(title ? [title] : []), ...body);
     count[kind] += body.length;
     total += body.length;
   };
   // The person first (few and always wanted), then the project takes what is left; the chats and
-  // the related projects are capped so they cannot crowd the project's own facts out.
-  section('About the user (holds in every project):', layers.personal, 'personal', Math.max(1, Math.floor(options.maxFacts / 2)));
+  // the related projects are capped so they cannot crowd the project's own facts out. The person's
+  // standing rules come whole, on a budget of their own: they are the same in every
+  // chat and must not depend on how long the other notes are.
+  const personalTitle = 'About the user (holds in every project):';
+  const fixed: string[] = [];
+  let fixedChars = personalTitle.length + 1;
+  for (const n of layers.personal.filter((x) => x.always)) {
+    const line = `- ${n.type ? `[${n.type}] ` : ''}${n.text}${id(n.id)}`;
+    if (fixedChars + line.length + 1 > options.maxChars) break;
+    fixed.push(line);
+    fixedChars += line.length + 1;
+  }
+  if (fixed.length > 0) {
+    lines.push(personalTitle, ...fixed);
+    count.personal += fixed.length;
+  }
+  section(fixed.length > 0 ? '' : personalTitle, layers.personal.filter((x) => !x.always), 'personal', Math.max(1, Math.floor(options.maxFacts / 2)));
   section(`This project${layers.projectName ? ` (${layers.projectName})` : ''}:`, layers.project, 'project', options.maxFacts);
   section('Earlier chats on this project (newest first):', layers.sessions, 'sessions', 3);
   for (const r of layers.related) section(`Related project ${r.name} (its own memory; this task seems to reach into it):`, r.notes, 'related', 4);
-  if (total === 0) return none;
-  return { text: [head, ...lines, tail].join('\n'), facts: total, ...count };
+  if (total === 0 && fixed.length === 0) return none;
+  return { text: [head, ...lines, tail].join('\n'), facts: total + fixed.length, ...count };
 }
 
 /**

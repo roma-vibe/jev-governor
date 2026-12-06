@@ -16,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveLang, systemLocales } from '../hooks/lib/lang.ts';
+import { MOD_VERSION } from '../hooks/lib/version.ts';
 import { DEFAULT_CONFIG, expandHome, resolveConfig } from '../hooks/lib/config.ts';
 import { parseLang, setFallbackLang, tr, withLang } from './lib/i18n.ts';
 import { jevAsker, noul, type HttpLike } from '../hooks/lib/jev.ts';
@@ -27,7 +28,8 @@ import { afterReset, readReset } from './lib/reset.ts';
 import { createMemory } from './lib/memory.ts';
 import { createProjects, entriesOfProject } from './lib/projects.ts';
 
-const VERSION = '0.3.18';
+// One version for the mod and its UI.
+const VERSION = MOD_VERSION;
 const UI_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(UI_DIR);
 const DIST = path.join(UI_DIR, 'dist');

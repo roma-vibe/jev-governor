@@ -20,14 +20,20 @@ const kinds = computed<{ value: LedgerKind | ''; label: string }[]>(() => [
   { value: 'handoff', label: t('handoff: context handoff to a new chat') },
   { value: 'hint', label: t('hint: new chat hints') },
   { value: 'override', label: t('override: your /model and effort changes') },
-  { value: 'chat', label: t('chat: /jevg chat and /jevg idle in a chat') },
+  { value: 'chat', label: t('chat: /jevg chat, /jevg idle and /jevg corp in a chat') },
   { value: 'light-up', label: t('light-up: a light subagent moved to the standard model') },
+  { value: 'fable-nudge', label: t('fable-nudge: the mod sent the model to the Fable advisor') },
+  { value: 'parallel-note', label: t('parallel-note: the mod asked to split the work into parallel parts') },
+  { value: 'loop', label: t('loop: the mod caught a repeated call or test run') },
+  { value: 'inject', label: t('inject: context the mod added to a prompt') },
   { value: 'memory', label: t('memory: long-term memory calls') },
   { value: 'rerun-after-prune', label: t('rerun-after-prune: rerun of what compaction removed') },
   { value: 'redacted', label: t('redacted: secrets removed from requests to Jev') },
   { value: 'window', label: t('window: auto-compaction window per session') },
   { value: 'tools', label: t('tools: long unused tools behind ToolSearch') },
+  { value: 'mcp', label: t('mcp: MCP servers held for on demand and connected') },
   { value: 'mod-call', label: t('mod-call: the mod’s own model calls and their tokens') },
+  { value: 'agent-limit', label: t('agent-limit: Agent calls over the agent limit') },
   { value: 'error', label: t('error: errors') },
 ]);
 
@@ -248,6 +254,17 @@ function details(e: LedgerEntry): string {
       return [e.brief?.verdict, e.brief?.complete !== undefined ? `P(complete) ${fmtP(e.brief.complete)}` : '', e.brief?.tooBig !== undefined ? `P(too big) ${fmtP(e.brief.tooBig)}` : '', reasons(e)].filter(Boolean).join(' · ');
     case 'light-up':
       return reasons(e);
+    case 'parallel-note':
+    case 'loop':
+    case 'inject':
+      return String(e.text ?? '');
+    case 'fable-nudge':
+      return [
+        e.risky !== undefined ? t('risky {value}', { value: fmtP(e.risky) }) : '',
+        e.pStrong !== undefined ? `P(opus) ${fmtP(e.pStrong)}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
     case 'memory':
       return e.memory
         ? [
@@ -287,6 +304,12 @@ function details(e: LedgerEntry): string {
         .join(' · ');
     case 'tools':
       return e.tools ? t('{n} characters out of every request: {names}', { n: fmtNum(e.tools.chars), names: e.tools.deferred.join(', ') }) : '';
+    case 'mcp':
+      return e.mcp
+        ? e.mcp.connected
+          ? t('connected on demand: {name}', { name: e.mcp.connected })
+          : t('held: {held} · connected: {passed}', { held: e.mcp.held.join(', ') || '—', passed: e.mcp.passed.join(', ') || '—' })
+        : '';
     case 'mod-call':
       return e.call
         ? t('{purpose} on {model}: in {input} · out {output} · cache {read}/{write}', {
@@ -298,6 +321,8 @@ function details(e: LedgerEntry): string {
             write: fmtNum(e.call.cacheWrite),
           })
         : '';
+    case 'agent-limit':
+      return e.text ?? '';
     case 'error':
       return e.error ?? '';
   }
@@ -323,10 +348,15 @@ const kindBadge: Record<string, string> = {
   redacted: 'badge-gray',
   chat: 'badge-indigo',
   'light-up': 'badge-amber',
+  'fable-nudge': 'badge-indigo',
+  'parallel-note': 'badge-indigo',
+  loop: 'badge-amber',
+  inject: 'badge-gray',
   memory: 'badge-green',
   'rerun-after-prune': 'badge-amber',
   override: 'badge-indigo',
   window: 'badge-gray',
+  'agent-limit': 'badge-amber',
   error: 'badge-red',
 };
 

@@ -29,6 +29,7 @@ outputs/<session>/pruned/index-<agentId>.md  the same for one subagent
 handoffs/<id>.md            a capsule for a new chat (/jevg getctx, /jevg fresh); kept handoff.keepDays (30)
 handoffs/<id>.json          its record: id, cwd, session, title, focus, tokens, sourceTokens, turns, brief, jev, path, attached[]
 ledger/<YYYY-MM-DD>/<session>.jsonl   LedgerEntry per line, written by the mod only (`v`: mod version, since 0.3.2)
+spend-sync.json             the spend sync's cursor (corp.spend, 0.3.30): ledger files sent, transcript folders found
 ui.pid                      pid of a detached UI server
 ```
 
@@ -43,6 +44,7 @@ ui.pid                      pid of a detached UI server
 | `projects/*` | — | scans, merges learned commands, edits |
 | `describe/*` | `pending` → `working` → `done`/`error` | creates, merges `done` into `projects/`, deletes |
 | `ledger/**` | append | read only |
+| `spend-sync.json` | after a spend sync | — |
 
 The mod re-reads `config.json` at the start of every turn (by mtime) and
 re-reads the registry before every subagent spawn (by directory mtimes), so UI
@@ -149,11 +151,30 @@ and `-grader-2`), and Jev's vote then split between them. Now:
 - `subagent` also carries `light: true` when the task qualified for the light model
   (read-only, not risky, P(strong) below `router.lightBelow`, effort `high` or less; before 0.3.5 `medium`) and
   `lightApplied` (whether it ran there: `router.lightSubagents` `on` or `shadow`).
-- `chat` — `/jevg chat on|off`, `/jevg chat fable|fable:<effort>|default|auto` or `/jevg idle on|off` in a chat
-  (`text`, `reasons` give the state after). The switches themselves live in the engine store under
-  `chat:<session>` (`off`, `idle`, and `fable`: `{ on, maxEffort? }` when the chat made its own choice).
+- `chat` — `/jevg chat on|off`, `/jevg chat fable|fable:<effort>|fable:call|default|auto`, `/jevg idle on|off` or
+  `/jevg corp on|off` in a chat (`text`, `reasons` give the state after). The switches themselves live in the
+  engine store under `chat:<session>` (`off`, `idle`, `fable`: `{ on, maxEffort?, advisor? }` when the chat made its own
+  choice (`fable:call` stores `{ on: false, advisor: true }`, `default` `{ on: false, advisor: false }`, 0.3.29), and `corpOff: true` when Corpags is left out of the chat, 0.3.26).
 - `light-up` — a light subagent moved to the standard model after
   `router.lightMaxSteps` steps or failed tool calls (`reasons` says which).
+- `fable-nudge` (0.3.29) — Fable on call: a note added after a tool result of the main chat that sends the
+  model to the advisor. `scope: main`, `text`: for a check that keeps failing `failure: <check> (<n> fails)`
+  (for example `failure: npm run check (3 fails)`), for a turn Jev read as risky or hard the start of the
+  request; the turn's note also carries `risky` and `pStrong`. See docs/ARCHITECTURE.md, "Fable on call".
+- `parallel-note` (0.3.31) — a note added after a tool result that asks for work to be split into parallel parts.
+  `scope: subagent` with `agentId` and `text: split: <n> tool calls` (a subagent past `agents.splitAt`;
+  again at three times as many), or `scope: main` with `text: solo: <n> edits, no subagent: <start of the turn's
+  request>` (the main chat after `agents.soloEditsAt` file edits of its own in a turn with no Agent call).
+  See docs/ARCHITECTURE.md, "Parallel work". With `contractors.pipeline` on (0.3.33) also `scope: main`
+  with `text: pipeline: <n> code edits, no contractor: <start of the turn's request>`: the main chat
+  after `contractors.noteAtEdits` code edits of its own in a turn with no contractor delegation.
+  0.3.34 adds `text: limits: <provider> out|back, …` (a Corpags result changed a contractor's limit
+  state) and `text: vibe model: zai-glm-5-3 (round <n>)` (a Vibe round the mod moved to GLM).
+- `subagent` entries of the mod's own agents (0.3.29) carry `agent: "fable-advisor"` or `agent: "scout"` and
+  `subagentType` `jev-governor:fable-advisor` / `jev-governor:scout`. The advisor's `reasons` start with
+  "Fable on call: the advisor" (or "the advisor while Fable on call is off: the strong model"); the scout's with
+  "scout: the light model" (`light: true`, `lightApplied: true`) or "scout: model kept, named in the request (<model>)".
+  Their `model` and `effort` are set by the mod, not by Jev: no `pStrong`. Every advisor call is one entry; there is no cap.
 - `rerun-after-prune` — after a compaction the model ran a pruned command or
   read a pruned file again (`text` names the call). With `output-read` of
   `pruned/` files, the measure of how often pruned content is needed.
@@ -163,7 +184,8 @@ and `-grader-2`), and Jev's vote then split between them. Now:
   would have removed more than `compaction.maxPruneRatio`) and
   `compaction.via` (`api` / `command`: how our own compaction was started).
 - `handoff` also has `action: clear` (the chat cleared by `/jevg fresh`) and
-  `handoff.fresh` on a capsule `/jevg fresh` made.
+  `handoff.fresh` on a capsule `/jevg fresh` made; `handoff.auto` and
+  `handoff.newTopic` when auto fresh made it (0.3.28).
 - `trim` also carries `trim.persisted` and `trim.fullChars` when Claude Code
   had already saved a big Bash output to a file and left a 2KB preview: the
   mod trimmed that file instead (`charsBefore` is then the preview).
@@ -187,6 +209,17 @@ and `-grader-2`), and Jev's vote then split between them. Now:
   (asked, nothing added). A `subagent` entry may carry the same `memory` object.
 - `usage` also carries `long` (0.3.5): the part of the turn from steps with a prompt over 100K tokens
   (`input`, `output`, `cacheRead`, `cacheWrite`, `steps`), priced on Haiku 5.5's long rate card.
+- Corpags requests (0.3.32, `hooks/lib/request.ts`): the consult's `memory` entry (`action: "corp"`, `ok`)
+  carries `requestId`, and `usage`, `turn`, `subagent` and `mod-call` entries carry `req`, the request
+  they belong to. A session's current request is its last consult's: the mod's own at the chat's first
+  task (a failed one leaves none) or, at any later task, the request named in the result of the main
+  chat's own Corpags `consult` tool call (`mcp__corpags__consult`; a subagent's or an errored call
+  changes nothing). That tool returns only text: the id is read from its heading, ``# Brief from <corp>
+  (request `<id>`)`` or ``# Corpags work packet (request `<id>`)``, else from a JSON `requestId`. Kept in the store as `corp-request:<session>`, so a resumed chat goes on with the
+  latest. A subagent's entries
+  carry the request current when it was spawned (remembered per agent id, the last 500, not cleared by
+  `/clear`), so a subagent spawned under request A whose usage arrives after request B's consult still
+  counts for A. No current request, no `req`. Only the service's shape, a lowercase UUID, is kept, stamped or sent.
 - `error` — `error` text (Jev timeouts, drafting failures …).
 
 ## Projects
@@ -224,9 +257,58 @@ handoff briefs). Spending is counted in any mode; shadow-mode sessions are not
 part of the savings or `actual`. `withoutMod` = `actual` + saved. `totals.cost`
 splits the managed turns' cost into input, output, cache reads and cache writes.
 
+## Spend sync (`corp.spend`, 0.3.30)
+
+The ledger's spend goes to Corpags' spend page, one row per ledger file (`<day>/<session>`):
+`POST <corp.url>/api/corp/spend` with `{ "items": [SpendRow, …] }`, JSON, at most 200 rows a batch,
+15 s per batch. The service upserts by (session, day), so a row sent again replaces the stored one.
+Only numbers and labels leave the machine: the session id, the day, the project's folder name and
+path, first and last entry time, the mod version, counts and dollar sums; no prompt or answer text.
+
+- When: `corp.enabled` and `corp.spend`, at the process's start (not waited for) and at the end of a
+  main turn, at most once in 10 minutes per process, one run at a time. Not gated on the mod being on
+  in the chat, on shadow mode or on `/jevg corp off`: the page compares those chats too.
+- Cursor, `spend-sync.json`: `{ "v": 1, "files": { "<day>/<session>": mtimeMs }, "cwds": { "<session>": cwd } }`.
+  Only a ledger file whose mtime differs is read (by 2 MiB ranges); a file enters `files` once its
+  batch got a 2xx, or at once when it has nothing to send (no `usage`, `turn` or `mod-call`). The first
+  failed batch stops the run; the next run sends the rest. A failure is one `error` ledger line per
+  process (`spend sync: …`). A batch the service refuses as invalid (HTTP 400 with
+  `{"error":{"code":"bad_request","message":…}}`, Corpags' validation error, 0.3.32) is sent again row by row; a row refused on its own is passed over for good
+  (its file enters the cursor) and said in an `error` line (`spend sync: N row(s) refused as invalid,
+  passed over: …`), counted as it is passed over even when a later row's post fails. Network errors,
+  5xx and any other status or body never move the cursor. A stored batch's answer
+  (`{ok, stored, droppedSlices, dropped}`) with `droppedSlices` > 0 (request slices Corpags dropped and
+  the row kept) gives an `error` line `spend sync: N request slice(s) dropped by Corpags: <first 3 reasons>`.
+- Row (`hooks/lib/spend.ts`), every cost at list prices with `usageCost`: `mainUsd` (main `usage`,
+  1-hour cache writes), `subUsd` (subagent `usage`, 5-minute writes), `packetUsd` (the part of it whose
+  `agent` matches `/packet/i`), `modUsd` (`mod-call`, a handoff on 1-hour writes), `tokensIn`,
+  `tokensOut`, `cacheRead`, `cacheWrite` (all `usage`), `turns` (main `turn`), `subagents`, `briefs` and
+  `briefChars` (`memory` with `action: "corp"`, `ok`), `briefTaxUsd` (an upper-bound estimate: the
+  briefs' tokens so far, chars / 3.5, re-read by every later main request × its `steps` at the cache
+  read price, plus one 1-hour write per brief), `scheduled` (a main turn with `origin:
+  "scheduled-trigger"`), `loop` (such a turn whose text names `corpags-loop`), `corpOff` (a `chat` line
+  with the reason `corpags off`), `firstAt` / `lastAt` (ms), `modVersion` (the last entry's `v`).
+- `requests` (0.3.32, `hooks/lib/spendreq.ts`), on every row, the service's contract (optional there; a
+  row sent again replaces its slices): `[{ requestId, firstAt, lastAt, turns, subagents, mainUsd,
+  subUsd, packetUsd, modUsd, activeMs }]`, one per request named in the file (an entry's `req`, or a consult's
+  `memory.requestId`, which opens the slice and sets its `firstAt`), in the order the requests began.
+  Each entry is priced once and the same figure goes to the row and to its slice, so the slices never
+  sum above the row; an entry without `req` is in no slice. A file written before 0.3.32 sends `[]`
+  and the same totals. `activeMs` (whole ms, ≥ 0) is the sum of the gaps between the request's
+  consecutive `usage` entries in the row, main and subagent alike, counting only gaps ≤ 5 min (300 000 ms); 0 with one entry.
+- Folder: `project` is the last ledger `project` that is not `spare-*`; `cwd` is the session's root for
+  the current session. A row with no project gets the first `cwd` of its transcript
+  (`~/.claude/projects/<dir>/<session>.jsonl`, the first 64 KiB; the folders are listed once a run and
+  only when needed, the answer cached in `cwds`, a miss as `""`) and its basename as `project` unless it
+  is a `spare-*` folder.
+- Backfill by hand: `node scripts/spend-sync.ts [--url http://127.0.0.1:8784] [--from YYYY-MM-DD] [--dry]
+  [--data DIR] [--projects DIR]` sends every file from `--from` on (default all) and neither reads nor
+  writes the cursor; `--dry` prints rows, sessions, the dollar sums, briefs and loop rows and sends nothing.
+
 ## Settings added after the first review
 
 - `excludeProjects` — paths whose sessions send nothing to Jev.
+- `corp.spend` (true, 0.3.30) — per-session spend rows to Corpags while `corp.enabled` is on (see "Spend sync").
 - `compaction.maxPruneRatio` (0.8), `compaction.resultPreviewChars` (150).
 - `router.expectedTurns` (4) — turns a move to Sonnet must pay back within.
 - `router.mainDowngrade` (false, 0.3.18) — whether the main chat may be moved from Opus down to Sonnet at
@@ -248,6 +330,9 @@ splits the managed turns' cost into input, output, cache reads and cache writes.
   never mid-chat (that would rewrite the cache). The `tools` ledger line lists what was deferred.
 - `handoff.suggestColdAtTokens` (300k) — suggest `/jevg fresh` when the cache
   of a context this large went cold.
+- `handoff.autoFresh` (on), `handoff.autoFreshAtTokens` (150k), `handoff.autoFreshAt`
+  (0.85) — do `/jevg fresh` by itself on a typed new task when the chat is this
+  large and its cache went cold (docs/CONTEXT.md §4).
 - `projects.enabled` — the whole project panel.
 - `pathOverrides` (0.3.14) — `[{"path": "~/ab/fastdev-B", "set": {"agents": {"brief": "on"}}}]`: settings merged
   over the file for sessions whose project root is `path` or inside it (key by key, in file order; for A/B
@@ -257,25 +342,49 @@ splits the managed turns' cost into input, output, cache reads and cache writes.
   cost), so the mod pushes work toward several narrow workers on complete briefs:
   - `agents.delegationGuide` (true) — a brief template (goal, files, what it cannot guess, done-when,
     report; prefer several narrow subagents) appended to the Agent tool's description.
+  - `agents.splitAt` (150, 0.3.31; 0 is off) — a subagent past this many tool calls gets a `<parallel-note>`: stop at a clean
+    point and report the rest as separate parts; again once at three times as many.
+  - `agents.soloEditsAt` (20, 0.3.31; 0 is off) — the main chat gets a `<parallel-note>` once per turn after this many file
+    edits of its own with no Agent call in the turn. The recipe for parallel parts is also appended to the
+    `agents.delegationGuide` text. See "Parallel work" in docs/ARCHITECTURE.md.
   - `agents.scopeNote` (true), `agents.fileLines` (300) — a `<scope-note>` on every writing worker's
     task: touch only what the task names, small files of one responsibility, read ranges not whole files.
-  - `agents.brief` (`shadow` | `on` | `off`, default `shadow`), `briefWeakAt` (0.35), `tooBigAt` (0.6),
-    `bigSteps` (150) — Jev judges each brief (complete? too big for one worker? expected tool calls). In
-    `shadow` it only records; in `on` the parent is refused once per task when it is too big, or too thin
-    for a lighter model (the retry of the same task goes through). Read-only agents are never refused.
+  - `agents.brief` (`shadow` | `on` | `off`, default `shadow`), `briefWeakAt` (0.35), `tooBigAt` (0.95;
+    0.6 before 0.3.20), `bigSteps` (150) — Jev judges each brief (complete? too big for one worker? expected
+    tool calls). In `shadow` it only records; in `on` the parent is refused once per task when it is too
+    big, or too thin for a lighter model (the retry of the same task goes through). Read-only agents are
+    never refused. Over 2026-10-20…11-19, 88% of the tasks at P(too big) ≥ 0.95 ran past 150 steps (22 of
+    25) and 35% of those at ≥ 0.6 (108 of 311): only the higher threshold is safe to refuse on.
+  - `router.subagentEffortCap` (`off` | `ab` | `on`, default `ab`), `router.subagentMaxEffort` (`high`) — a
+    subagent's effort above the ceiling is lowered to it, never for a risky task (`router.riskyAt`) or an
+    effort the agent's definition pins. `ab`: half of such tasks (by a hash of the task's text) are lowered,
+    the other half left as chosen; the ledger's `subagent` entry carries `effortCap` (`group`: `capped` |
+    `control`, `from`, `to`) and `node scripts/monitor.mjs` §4 compares the two groups.
   - `router.roles` (`shadow` | `on` | `off`, default `shadow`), `roleAt` (0.5), `roleBriefOk` (0.5),
     `rolePStrongMax` (0.9) — model by kind of work: planning/review/security stay strong, implementing a
     complete brief goes to the standard tier, documentation and simple tests to the light model; never when
     risky, with a thin brief, or when Jev is sure Opus is needed. Ledger `brief` carries `roleWould`.
   - `node scripts/monitor.mjs` §4b prints verdicts, roles, steps/context/cost per worker and the share of
     cost in workers over 150 steps.
+- Contractor pipeline (0.3.33, off by default; see docs/ARCHITECTURE.md, "Contractor pipeline"):
+  - `contractors.pipeline` (false) — the recipe for code by Mistral Vibe or Grok behind unit tests by Haiku
+    or Codex Sol, the lead's test run and one cheap review is appended to the Agent tool's description.
+  - `contractors.executors` (`providers`, 0.3.35) — who plays the Corpags contractors: `providers` or
+    `claude`; the full Fable mode (`fable.enabled`) makes it `fable` whatever this says. Corpags reads
+    both in this file too. A chat's own choice is `executors` in `chat:<session>`.
+  - `contractors.noteAtEdits` (3; 0 is off) — while the pipeline is on, the main chat gets a `<contractor-note>`
+    once per turn after this many code-file edits of its own with no `mcp__corpags__delegate` call in the turn.
 - `router.lightSubagents` (`shadow` | `on` | `off`, default `on` since 0.3.5), `router.lightBelow` (0.25),
   `router.lightMaxSteps` (80), `models.light` (`claude-haiku-5-5`; a config naming Haiku 4.5 is moved to it) —
   read-only subagents with an easy task on the light model: Haiku 5.5 costs $0.10/$0.50 per MTok with cache
-  reads at $0.01 under a 100K-token prompt and $0.50/$2.50, $0.05 above (Sonnet 5.5: $2/$10, $0.20), and
+  reads at $0.01 under a 100K-token prompt and $0.50/$2.50, $0.05 above (Sonnet 5.5: $2/$10, $0.10), and
   reading is where subagents spend. It takes the chosen effort. In `shadow` the mod only records what it
   would have chosen (`light`, `lightApplied: false`); `node scripts/monitor.mjs` prints what those
   subagents would have cost on Haiku.
+- `agents` (0.3.25 adds): `warnAt` (6: from this many running agents a new Agent call goes through with
+  a note to the model that the owner wants such a run agreed in the plan), `max` (30: from this many it is
+  refused); 0 turns either off. Counted over the whole session (background agents and subagents' own
+  agents included); ledger kind `agent-limit` (`count`, the verdict in `text`).
 - `memory` (0.3.16 adds): `url` (empty: the key file's `base_url`, else http://127.0.0.1:8787), `keyFile`
   (`~/.config/mnema-mcp/config.toml`), `personal` (empty: the login), `maxPersonal` (6), `sessionNotes` (true),
   `related` (true), `relatedMax` (2), `relatedAt` (0.6), `autoSaveCheck` (`jev` | `model`), `autoSaveKeepAt` (0.6);
@@ -284,8 +393,9 @@ splits the managed turns' cost into input, output, cache reads and cache writes.
   `startCommand` (empty: `scripts/mnema-local.sh start`), `recallOnStart` (true), `recallForSubagents` (true),
   `subagentMinChars` (200), `saveOnHandoff` (true), `autoSave` (true, 0.3.10), `autoSaveModel` (`claude-haiku-5-5`, reads the dialog), `autoSaveCheckModel` (`claude-sonnet-5-5`, checks the few candidates), `autoSaveEveryTurns` (6), `autoSaveIdleMinutes` (3), `autoSaveMaxFacts` (3), `modelTools` (true), `modelRecall` (false), `maxChars` (2500), `maxFacts` (12),
   `timeoutMs` (2500). See README, "Long-term memory".
-- `fable` (Fable mode): `enabled` (false), `model` (`claude-fable-5-2`), `maxEffort` (`max`: the highest effort a request of the mode carries). On: every turn and subagent runs on `model`, Jev is
+- `fable` (Fable mode): `enabled` (false), `advisor` (false, 0.3.29: Fable on call), `model` (`claude-fable-5-2`), `maxEffort` (`max`: the highest effort a request of the mode carries). On: every turn and subagent runs on `model`, Jev is
   asked only for the effort (no tier questions; turn and subagent entries carry no `pStrong`). See
-  docs/ARCHITECTURE.md, "Fable mode". Priced in `hooks/lib/savings.ts` as family `fable` (Fable 5.2 and later:
-  $8 / $40 per MTok; cache read $0.20 and writes $10 / $16 are scaled from Fable 5.1's card, not published
-  figures); Fable 5 / 5.1 stay on `fable5` ($10 / $50).
+  docs/ARCHITECTURE.md, "Fable mode". `advisor` on (with `enabled` off; ignored while `enabled` is on): the models stay as routed, the
+  mod's agent `jev-governor:fable-advisor` (read-only, `model`, effort `xhigh`) is offered to the model, and notes after a tool result send it there when a check keeps failing
+  or Jev reads a turn as risky or hard; no cap on calls. See "Fable on call". The scout agent has no setting of its own: it is offered while `router.lightSubagents` is not `off` and `enabled` is off. Priced in `hooks/lib/savings.ts` as family `fable` (Fable 5.2 and later:
+  $8 / $40 per MTok; cache read $0.20 and writes $10 / $16, the published figures as of 2026-11-19); Fable 5 / 5.1 stay on `fable5` ($10 / $50).

@@ -14,7 +14,14 @@ export type PathOverride = { path: string; set: Record<string, unknown> };
  * A chat's own Fable choice, over the settings whatever they say (`/jevg chat fable`, `fable:<effort>`,
  * `default`): the mode on, with its own maximum effort when one is given, or off as if the setting were.
  */
-export type ChatFable = { on: boolean; maxEffort?: Effort };
+/** Who plays the Corpags contractors (lib/executors.ts). */
+export type Executors = 'providers' | 'claude' | 'fable';
+/** Fable mode's subagents: routed as usual (`routed`) or pinned to Fable like the main chat (`fable`). */
+export type FableHelpers = 'routed' | 'fable';
+/** A chat's own choice; `fable` comes only with the Fable mode itself. */
+export type ChatExecutors = 'providers' | 'claude';
+
+export type ChatFable = { on: boolean; maxEffort?: Effort; advisor?: boolean };
 
 export type GovernorConfig = {
   version: 1;
@@ -59,8 +66,18 @@ export type GovernorConfig = {
    * `maxEffort` is the highest effort a request of the mode may carry: Jev's choice, an
    * escalation, a specialist's pinned effort and the session's own effort all stop at it
    * (`max`: no limit beyond `router.maxEffort`).
+   *
+   * `advisor` (Fable on call): the models stay as routed, and Fable is one read-only agent
+   * (`jev-governor:fable-advisor`) the model calls at the moments that matter, with notes from the
+   * mod when Jev reads a task as risky or hard and when a check keeps failing. No cap: the calls
+   * are counted in the journal. Ignored while `enabled` is on (everything is Fable then).
+   *
+   * `helpers`: what the mode pins besides the main chat. `routed` (default): only the main chat,
+   * its forks and the handoff brief run on Fable; ordinary subagents are routed as without the
+   * mode (tiers, the light model, roles), their effort still capped by `maxEffort`, and contractor
+   * stand-ins are Claude subagents. `fable`: every subagent and stand-in runs on Fable too.
    */
-  fable: { enabled: boolean; model: string; maxEffort: Effort };
+  fable: { enabled: boolean; advisor: boolean; model: string; maxEffort: Effort; helpers: FableHelpers };
   router: {
     /** Choose the main conversation's model (only where the prompt cache allows). */
     mainModel: boolean;
@@ -72,6 +89,12 @@ export type GovernorConfig = {
      * one; subagents are not affected.
      */
     mainDowngrade: boolean;
+    /**
+     * Move the main conversation up to the strong model on a warm cache only for a risky turn; a hard
+     * but not risky turn stays on its model and gets a note to hand the hard piece to a strong
+     * subagent (the model ladder). Off: the 0.3.x behaviour, a warm upgrade at `forceUpgradeAt`.
+     */
+    mainUpgradeRiskyOnly: boolean;
     /** Choose the main conversation's effort every turn (cache-safe on Opus/Sonnet 5.5). */
     mainEffort: boolean;
     /** Choose model and effort for every subagent at spawn. */
@@ -89,7 +112,7 @@ export type GovernorConfig = {
     /**
      * Read-only subagents with an easy task on the light model (Haiku 5.5): $0.10/$0.50 per MTok and
      * cache reads at $0.01 under a 100K-token prompt (5× that above), against Sonnet 5.5's $2/$10 and
-     * $0.20. `shadow` only records what it would have chosen.
+     * $0.10. `shadow` only records what it would have chosen.
      */
     lightSubagents: 'off' | 'shadow' | 'on';
     /** A subagent goes light only when P(strong) is below this. */
@@ -101,6 +124,13 @@ export type GovernorConfig = {
      * implementing on the standard tier, docs and simple tests on the light model. `shadow` only records.
      */
     roles: 'off' | 'shadow' | 'on';
+    /**
+     * A subagent's effort above `subagentMaxEffort` is lowered to it, unless the task is risky or the
+     * agent's definition pins the effort. `ab`: half of such subagents are lowered and the other half
+     * left as chosen, both marked in the ledger (`effortCap`), to compare cost and outcome.
+     */
+    subagentEffortCap: 'off' | 'ab' | 'on';
+    subagentMaxEffort: Effort;
     /** The role is used only when its probability reaches this. */
     roleAt: number;
     /** A role lowers the tier only when P(brief complete) reaches this. */
@@ -192,6 +222,22 @@ export type GovernorConfig = {
     tooBigAt: number;
     /** Expected tool calls at which a too-big task is refused. */
     bigSteps: number;
+    /**
+     * A subagent past this many tool calls is told (once, and again at three times as many) to stop
+     * at a clean point and report the rest as parts its lead can run in parallel (0: off).
+     */
+    splitAt: number;
+    /**
+     * Hard budget: a subagent past this many tool calls has every further tool call denied with an
+     * order to answer now with what is done and what is left (0: off). Above `splitAt`.
+     */
+    hardStopAt: number;
+    /** The main chat, after this many file edits of its own in a turn with no subagent, is told once to split the rest (0: off). */
+    soloEditsAt: number;
+    /** Agents running at once in a session (subagents' own included) above which a new Agent call carries a note to agree the run in the plan (0: off). */
+    warnAt: number;
+    /** Agents running at once at which a new Agent call is refused (0: off). */
+    max: number;
   };
   compaction: {
     /** Replace the compaction summary with Jev pruning of stale tool calls. */
@@ -260,6 +306,13 @@ export type GovernorConfig = {
     suggestAt: number;
     /** Also suggest it when the cache of a context at least this large went cold (0 = never). */
     suggestColdAtTokens: number;
+    /**
+     * Do `/jevg fresh` by itself: a message on a chat of at least `autoFreshAtTokens` whose cache went
+     * cold, judged a new task by Jev (`autoFreshAt`), clears the chat and goes in with a capsule.
+     */
+    autoFresh: boolean;
+    autoFreshAtTokens: number;
+    autoFreshAt: number;
     /** Days to keep capsules. */
     keepDays: number;
   };
@@ -399,6 +452,12 @@ export type GovernorConfig = {
     keep: string[];
     idleDays: number;
     minChars: number;
+    /** MCP servers held back at a chat's start and connected on demand (lib/mcp.ts). */
+    mcpOnDemand: boolean;
+    mcpPinned: string[];
+    mcpNotes: Record<string, string>;
+    /** mcp-recipes' `servers/catalog.json`: `mcp_servers list` marks the servers that have recipes; '' turns it off. */
+    mcpRecipes: string;
   };
   ui: {
     port: number;
@@ -411,8 +470,75 @@ export type GovernorConfig = {
     /** Node binary used by `/jevg ui` (PATH lookup when bare). */
     nodePath: string;
   };
+  /**
+   * Corpags: the owner's corporations of memory roles. On, the first task of a chat is put to the
+   * service (`/api/corp/consult`) and its packet or brief is added as context after the memory's notes.
+   */
+  corp: {
+    /** Off by default: the service is a separate app. */
+    enabled: boolean;
+    url: string;
+    /** `light`: one short pass. `deep`: the advisor asks roles one by one (slower, costs more). */
+    depth: 'light' | 'deep';
+    /** A service that does not answer in this time is skipped for the prompt. */
+    timeoutMs: number;
+    maxChars: number;
+    /**
+     * Send per-session spend rows from the ledger to the service (`/api/corp/spend`, its spend
+     * page): at startup and at a main turn's end, at most once in 10 minutes. On by default.
+     */
+    spend: boolean;
+  };
   /** Reserved for the Codex provider (not in v1). */
   codex: { enabled: boolean };
+  /** Contractor pipeline (lib/contractors.ts): code by Vibe or Grok behind a test gate. */
+  contractors: {
+    /** The recipe in the Agent tool's description and the note to the main chat. Off by default. */
+    pipeline: boolean;
+    /**
+     * `providers` (default): the contractors are agents of other providers. `claude`: Claude
+     * subagents play them, the model by how hard the work is. The full Fable mode overrides it: Fable
+     * subagents play them. Corpags reads it in the file too (its goal loop).
+     */
+    executors: 'providers' | 'claude';
+    /** The main chat's own code edits in a turn before the note; 0 = never. */
+    noteAtEdits: number;
+    /**
+     * The model ladder (lib/ladder.ts): tests by the strong model, code from the cheapest coder up
+     * (Vibe DeepSeek, Vibe GLM or Grok at Vibe's limit, Codex Sol, then a strong Claude subagent),
+     * a rung climbed only after its fix round fails the tests. Off: the 0.3.34 recipe.
+     */
+    ladder: boolean;
+    /** Coders that failed the same test cases before the test author is told to recheck those tests. */
+    recheckAfterCoders: number;
+  };
+  /**
+   * Claim check (lib/claimcheck.ts): an answer that says the tests or checks pass, from an agent that
+   * edited files after its last successful check run (or ran none), gets a note appended to it.
+   */
+  claimCheck: { enabled: boolean };
+  /**
+   * Loop guard (lib/loopguard.ts): the same call again and again, or a test run repeated with no
+   * edit between, gets a `<loop-note>` appended to its result; `escalate` also raises that loop's
+   * effort one level, as failed calls do.
+   */
+  loops: { enabled: boolean; escalate: boolean; repeatAt: number; testsAt: number; window: number; cycleAt: number; cooldown: number };
+  /**
+   * Lint after edit (scripts/edit-lint.ts, a PostToolUse command hook in the user's settings): a
+   * fast check of the edited file, its errors added to the edit's result. The script reads this
+   * setting with `pathOverrides`, so it is on or off per folder like the rest.
+   */
+  editLint: { enabled: boolean; timeoutMs: number; maxLines: number };
+  /**
+   * Context the mod adds to a prompt (memory notes, the corporation's brief, notes): each addition is
+   * measured in the ledger (`inject`), and above `maxChars` (0 = no cap) the lowest-priority parts are cut.
+   */
+  inject: { maxChars: number };
+  /**
+   * Benchmark baseline: MCP servers hidden from chats in this folder (tools, instructions), even with
+   * the mod off (`enabled: false`), so a control arm runs without the corporation. Empty by default.
+   */
+  bench: { hideServers: string[] };
 };
 
 export type AgentRecord = {
@@ -495,8 +621,14 @@ export type LedgerKind =
   | 'window'
   | 'memory'
   | 'tools'
+  | 'mcp'
   | 'brief'
   | 'mod-call'
+  | 'agent-limit'
+  | 'fable-nudge'
+  | 'parallel-note'
+  | 'loop'
+  | 'inject'
   | 'error';
 
 /** One line of ledger/<YYYY-MM-DD>/<session>.jsonl. */
@@ -506,11 +638,18 @@ export type LedgerEntry = {
   kind: LedgerKind;
   /** The mod version that wrote it (since 0.3.2). */
   v?: string;
+  /**
+   * `usage`, `turn`, `subagent`, `mod-call`: the Corpags request it belongs to (0.3.32): the session's
+   * last consult, or for a subagent's entry the one current at its spawn. Absent when there was none.
+   */
+  req?: string;
   scope?: 'main' | 'subagent';
   agentId?: string;
   project?: string;
   /** `tools`: the tools this process put behind ToolSearch and their descriptions' characters. */
   tools?: { deferred: string[]; chars: number };
+  /** `mcp`: the configured MCP servers held back at the chat's start, the ones let through, one connected on demand. */
+  mcp?: { held: string[]; passed: string[]; connected?: string };
   /** First characters of the prompt or task. */
   text?: string;
   model?: string;
@@ -527,6 +666,8 @@ export type LedgerEntry = {
   continuation?: number;
   pressure?: number;
   reasons?: string[];
+  /** `subagent`: the effort was above `router.subagentMaxEffort`: lowered (`capped`) or, in the A/B, left as chosen (`control`). */
+  effortCap?: { group: 'capped' | 'control'; from: Effort; to: Effort };
   /** `subagent`: the task qualified for the light model; `lightApplied` says whether it ran there. */
   light?: boolean;
   lightApplied?: boolean;
@@ -629,7 +770,7 @@ export type LedgerEntry = {
   /** A main turn: where its prompt came from (the engine's PromptOrigin kind: composer, sdk, coordinator, ...). */
   origin?: string;
   memory?: {
-    action: 'recall' | 'save' | 'start' | 'refuse' | 'extract' | 'note';
+    action: 'recall' | 'save' | 'start' | 'refuse' | 'extract' | 'note' | 'corp';
     /** Recall: notes added by layer, and the related projects read. Extract: where the facts went. */
     personal?: number;
     project?: number;
@@ -652,6 +793,8 @@ export type LedgerEntry = {
     chars?: number;
     ms?: number;
     error?: string;
+    /** `corp`: the Corpags request the consult opened (its `requestId`), when it answered (0.3.32). */
+    requestId?: string;
   };
   handoff?: {
     action: 'create' | 'attach' | 'clear' | 'cancel';
@@ -665,6 +808,10 @@ export type LedgerEntry = {
     path?: string;
     /** Made by `/jevg fresh`: the chat is cleared and the capsule attached to the next prompt. */
     fresh?: boolean;
+    /** Made and cleared by auto fresh (no command typed). */
+    auto?: boolean;
+    /** Auto fresh: Jev's `new_topic` probability that set it off. */
+    newTopic?: number;
     /** How the brief was asked (`fork`: over the cached context, nothing added to the chat). */
     briefVia?: 'fork' | 'turn';
   };
@@ -698,7 +845,7 @@ export type LedgerEntry = {
     skipped?: string;
   };
   error?: string;
-  /** `redacted`: secrets replaced in one request to Jev. */
+  /** `redacted`: secrets replaced in one request to Jev; `agent-limit`: the agents running when the call came. */
   count?: number;
   /** False when the decision was only logged (shadow mode). */
   applied?: boolean;
@@ -713,7 +860,7 @@ export type LedgerEntry = {
   dir?: string;
   success?: boolean;
   /** Rate-limit windows at the time, percent used. */
-  rate?: { fiveHour?: number; sevenDay?: number };
+  rate?: { fiveHour?: number; sevenDay?: number; other?: Record<string, number> };
 };
 
 /** One command of a project page (projects/<id>.json, written by the UI server). */

@@ -5,13 +5,18 @@
 // lossy summary. The policies live in ./lib (pure, unit-tested); this file
 // wires them to the engine. Data: ~/.claude/jev-governor (see docs/DATA.md).
 
-import type { EngineInterface, Register } from 'claude-code';
+import type { EngineInterface, Register, ToolInfo } from 'claude-code';
 
 import type { Message } from './lib/compaction/types.ts';
 
 import { MOD_VERSION } from './lib/version.ts';
+import { autoFreshGo, autoFreshSkip } from './lib/autofresh.ts';
 import { budgetPressure, describePressure, type Pressure } from './lib/budget.ts';
 import { archiveText, editedPath, indexLine, isPointerText, rerunKey, withPointers, type PrunedCall } from './lib/archive.ts';
+import { newLoopState, noteCall, type LoopState } from './lib/loopguard.ts';
+import { checkOutcome, claimNote, isCheckCommand, newClaimTrack, noteToolCall, type ClaimTrack } from './lib/claimcheck.ts';
+import { escalationNote, noteFailures, parseFailures, recheckNote, suspectCases, type CaseTrack } from './lib/ladder.ts';
+import { capBlocks } from './lib/injectcap.ts';
 import {
   attachedPrompt,
   BRIEF_MARKER,
@@ -34,17 +39,87 @@ import { planFolds, runCompaction, summarizeCompaction } from './lib/compaction/
 import { messageChars } from './lib/compaction/compact.ts';
 import { applyFolds, DEFAULT_FOLD_OPTIONS, foldArchiveText, foldFileName, foldKeeps, foldStats, type FoldOptions } from './lib/compaction/fold.ts';
 import { resolveLang, systemLocales } from './lib/lang.ts';
+import { coderOf, executorsGuide, executorsInFile, modeToSend, parseChatExecutors, readChatExecutors, standInOf, standsIn, type StandIn } from './lib/executors.ts';
 import { expandHome, isExcluded, parseChatFable, readChatFable, resolveConfig, withPathOverrides } from './lib/config.ts';
 import { clip, estimateContextTokens, recentHistory, type HistoryMessage } from './lib/history.ts';
 import { applyRole, briefQuestions, briefVerdict, DELEGATION_GUIDE, agentSetupIntent, denyText, readBrief, setupDenyText, withScopeNote, type BriefSignals, type BriefVerdict } from './lib/brief.ts';
 import { choice, jevAsker, noul, withTimeout, type JevAsker, type JevQuestions, type JevResponse } from './lib/jev.ts';
+import { corpBlock, limitsBody, parseConsult, shownIds } from './lib/corp.ts';
+import { consultedRequest, currentRequest, isConsultTool, rememberAgent, requestId, requestOf, setRequest } from './lib/request.ts';
+import { pushAnswer, refusedAsInvalid, spendState, syncSpend, type SpendIo } from './lib/spendsync.ts';
+import { CORP_OFF_NOTE, cutInstructions, isCorpServer, parseCorpArg, reachesCorpThroughRecipes, serversIn, withoutCorpEntries, withoutCorpTools } from './lib/corpoff.ts';
 import { isMemoryTool, looksDown, memoryBlock, personalNotes, projectNotes, recallTask, sessionNotes, type Block, type Layers } from './lib/memory.ts';
-import { findProject, link, memoryIds, mentioned, noteProject, readRegistry, relatedOf, syncMemories, type MemProject, type MemRegistry } from './lib/memreg.ts';
-import { chatTag, isSessionNote, memoryName, mnema, MnemaError, namedProject, personalId, projectId, readMcpConfig, remoteFromGitConfig, sameFact, SESSION_TAG, type Mnema, type MnemaConfig, type MnemaFact } from './lib/mnema.ts';
+import { dropSpares, findProject, isSpareRoot, link, memoryIds, mentioned, noteProject, readRegistry, relatedOf, syncMemories, type MemProject, type MemRegistry } from './lib/memreg.ts';
+import { chatTag, isSessionNote, memoryName, mnema, MnemaError, namedProject, personalId, projectId, readMcpConfig, remoteFromGitConfig, SESSION_TAG, type Mnema, type MnemaConfig, type MnemaFact } from './lib/mnema.ts';
 import { displayModel, modelLabel } from './lib/providers.ts';
 import { redact } from './lib/redact.ts';
-import { criticQuestions, extractPrompt, extractSystem, keptByJev, parseCandidates, parseSessionNote, realTurn, turnKey, type Candidate, type KnownFact } from './lib/autosave.ts';
+import { criticQuestions, extractPrompt, extractSystem, keptByJev, parseCandidates, parseSessionNote, realTurn, SHOWN_FACTS, turnKey, type Candidate, type KnownFact } from './lib/autosave.ts';
+import { planSave, type ShownFact } from './lib/factsave.ts';
+import { markOf, readMark, turnsToRead } from './lib/readmark.ts';
+import { AGENT_TOOLS, agentCap, runningAgents, type CapVerdict } from './lib/agentcap.ts';
+import {
+  ADVISOR,
+  ADVISOR_EFFORT,
+  advisorOn,
+  agentGuide,
+  checkSignature,
+  coreAgentOf,
+  coreAgentSpecs,
+  failureNudge,
+  isEditCall,
+  noteCheckFailure,
+  noteEdit,
+  NUDGE_QUIET_TURNS,
+  runFailed,
+  SCOUT,
+  SCOUT_EFFORT,
+  scoutOn,
+  shouldNudgeFailure,
+  turnNudge,
+  type CoreAgent,
+  textOf,
+} from './lib/advisor.ts';
+import { noteMainCall, noteSubCall, soloNote, splitNote, type SoloTrack, type SplitTrack } from './lib/parallel.ts';
+import {
+  available,
+  limitNote,
+  noteLimits,
+  notePipelineCall,
+  noteVibeRun,
+  pipelineGuide,
+  pipelineNote,
+  pipelineOn,
+  route,
+  vibeModel,
+  vibeNote,
+  type LimitTrack,
+  type PipeTrack,
+  type VibeChains,
+} from './lib/contractors.ts';
+import { dropStale, observable, startingCalls } from './lib/agentlive.ts';
 import { chunkQuestions, isClaudeSavedOutput, isLogCandidate, isRunnerCommand, LOG_KEY_LINES, logQuestion, persistedOutputPath, MIN_TRIM_GAIN, planTrim, renderTrim, trimKind, worthTrimming, type Chunk } from './lib/trim.ts';
+import {
+  MCP_NOTE_MAX,
+  MCP_TOOL,
+  MCP_TOOL_DESCRIPTION,
+  MCP_TOOL_SCHEMA,
+  MCP_INSTRUCTIONS_DELTA,
+  MCP_INSTRUCTIONS_SECTION,
+  catalogText,
+  findServer,
+  holdsHostServer,
+  hostEntry,
+  noteOf,
+  recipeHint,
+  recipeIndex,
+  recipeReaches,
+  isRecipesTool,
+  shouldHold,
+  toolServer,
+  type McpCatalog,
+  type McpConfig,
+  type RecipeIndex,
+} from './lib/mcp.ts';
 import { shouldDefer, type ToolUse } from './lib/tools.ts';
 import { commandDir, describePrompt, describeSystem, normalizeObserved, parseDescriptions } from './lib/commands.ts';
 import {
@@ -69,11 +144,14 @@ import {
 } from './lib/registry.ts';
 import {
   capEffort,
+  capSubagentEffort,
+  type EffortCap,
   decideMain,
   decideSubagent,
   escalate,
   fallbackDecision,
   fixedModel,
+  LADDER_HINT,
   looksLikeReading,
   isShortFollowUp,
   MAIN_STATE_CONTEXT,
@@ -96,6 +174,7 @@ import type {
 
 import {
   applyChatFable,
+  executors,
   basename,
   type MemoryScope,
   cacheWarm,
@@ -106,6 +185,7 @@ import {
   type Handoff,
   handoffDir,
   active,
+  corpOff,
   idleCompaction,
   jevKey,
   kTokens,
@@ -190,6 +270,8 @@ async function loadConfig($: EngineInterface, force: boolean): Promise<void> {
       S.cfgMtime = -1;
     }
   }
+  // `enabled` changed in the file (the UI, `/jevg reload`): a corp-off chat's tools and instructions follow.
+  refreshCorpHold($);
 }
 
 /**
@@ -352,6 +434,20 @@ async function registerAll($: EngineInterface): Promise<void> {
   }
 }
 
+/**
+ * The mod's own two agents, whatever `agents.exposeToModel` says: the Fable advisor and the scout.
+ * Offered by `agent.offer` only while they apply; the model and effort are set again at each spawn.
+ */
+async function registerCore($: EngineInterface): Promise<void> {
+  for (const spec of coreAgentSpecs(S.cfg)) {
+    try {
+      await $.agent.register(spec);
+    } catch (error) {
+      await ledger($, { kind: 'error', error: `register ${spec.name}: ${errorText(error)}` });
+    }
+  }
+}
+
 async function persistAgent($: EngineInterface, agent: AgentRecord, skills: readonly SkillRecord[]): Promise<void> {
   for (const skill of skills) {
     await $.fs.write(`${S.data}/skills/${skill.name}.json`, `${JSON.stringify(skill, null, 2)}\n`);
@@ -366,7 +462,8 @@ async function persistAgent($: EngineInterface, agent: AgentRecord, skills: read
 async function ledger($: EngineInterface, entry: Omit<LedgerEntry, 'ts' | 'session'>): Promise<void> {
   if (!S.data) return;
   const ts = nowIso();
-  const line = JSON.stringify({ ts, session: S.session, project: S.project, v: MOD_VERSION, ...entry });
+  const req = entry.req ?? requestOf(S.requests, S.session, entry.kind, entry.agentId);
+  const line = JSON.stringify({ ts, session: S.session, project: S.project, v: MOD_VERSION, ...entry, ...(req ? { req } : {}) });
   const path = `${S.data}/ledger/${ts.slice(0, 10)}/${S.session}.jsonl`;
   const run = async (): Promise<void> => {
     let lines = S.ledgerLines.get(path);
@@ -424,7 +521,7 @@ async function saveRoute($: EngineInterface): Promise<void> {
   }
 }
 
-/** The chat's own switches (`/jevg chat`, `/jevg idle`) outlive a restart and a resume of the chat. */
+/** The chat's own switches (`/jevg chat`, `/jevg idle`, `/jevg corp`) outlive a restart and a resume of the chat. */
 async function saveChat($: EngineInterface): Promise<void> {
   try {
     await $.store.set(`chat:${S.session}`, { ...S.chat, savedAt: Date.now() });
@@ -435,13 +532,39 @@ async function saveChat($: EngineInterface): Promise<void> {
 
 async function restoreChat($: EngineInterface): Promise<void> {
   try {
-    const saved = (await $.store.get(`chat:${S.session}`)) as { off?: unknown; idle?: unknown; fable?: unknown } | undefined;
+    const saved = (await $.store.get(`chat:${S.session}`)) as { off?: unknown; idle?: unknown; fable?: unknown; executors?: unknown; corpOff?: unknown } | undefined;
     const fable = readChatFable(saved?.fable);
-    S.chat = { off: saved?.off === true, idle: saved?.idle === true, ...(fable ? { fable } : {}) };
+    const own = readChatExecutors(saved?.executors);
+    S.chat = { off: saved?.off === true, idle: saved?.idle === true, ...(fable ? { fable } : {}), ...(own ? { executors: own } : {}), ...(saved?.corpOff === true ? { corpOff: true as const } : {}) };
   } catch {
     S.chat = { off: false, idle: false };
   }
   applyChatFable();
+  refreshCorpHold($);
+}
+
+/**
+ * The session's Corpags request (lib/request.ts) after a consult, kept in the store so that a
+ * resumed chat (another process) still stamps its usage with it.
+ */
+async function saveRequest($: EngineInterface, id: string | undefined): Promise<void> {
+  setRequest(S.requests, S.session, id);
+  try {
+    await $.store.set(`corp-request:${S.session}`, { id: currentRequest(S.requests, S.session) ?? null, savedAt: Date.now() });
+  } catch {
+    // best effort
+  }
+}
+
+async function restoreRequest($: EngineInterface): Promise<void> {
+  if (!S.session || currentRequest(S.requests, S.session)) return;
+  try {
+    const saved = (await $.store.get(`corp-request:${S.session}`)) as { id?: unknown } | undefined;
+    const id = requestId(saved?.id);
+    if (id) setRequest(S.requests, S.session, id);
+  } catch {
+    // none kept
+  }
 }
 
 async function restoreRoute($: EngineInterface): Promise<void> {
@@ -532,18 +655,128 @@ function times(n: number): string {
   return last >= 2 && last <= 4 && (n % 100 < 12 || n % 100 > 14) ? 'раза' : 'раз';
 }
 
+/**
+ * The windows besides the two the pace is read from (a weekly limit of one model, say), by the
+ * name the engine gives them: recorded, not acted on, until it is known what they are.
+ */
+function otherWindows(windows: readonly { kind: string; percentUsed: number }[]): { other?: Record<string, number> } {
+  const other: Record<string, number> = {};
+  for (const w of windows) if (w.kind !== 'five_hour' && w.kind !== 'seven_day' && Number.isFinite(w.percentUsed)) other[String(w.kind).slice(0, 40)] = w.percentUsed;
+  return Object.keys(other).length > 0 ? { other } : {};
+}
+
+/** When Claude's windows were last sent to Corpags, and what was sent. */
+const limitsSent = { at: 0, text: '' };
+
+/**
+ * Claude's plan windows go to the corporations' service (`corp.enabled`), which lists every
+ * provider's limits: only a Claude chat can see these. At most once a minute, and an unchanged
+ * reading once in ten; never waited for, a service that is away costs nothing.
+ */
+function sendLimits($: EngineInterface, windows: Parameters<typeof limitsBody>[0]): void {
+  const c = S.cfg.corp;
+  if (!c.enabled || !active() || shadow() || S.chat.off) return;
+  const body = limitsBody(windows);
+  if (!body) return;
+  const text = JSON.stringify(body);
+  const since = Date.now() - limitsSent.at;
+  if (since < 60_000 || (text === limitsSent.text && since < 600_000)) return;
+  limitsSent.at = Date.now();
+  limitsSent.text = text;
+  void withTimeout(
+    $.http.fetch(`${c.url}/api/corp/limits/claude`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: text }),
+    (ms) => $.clock.sleep(ms),
+    3000,
+  ).catch(() => undefined);
+}
+
+/** A spend sync starts at most this often per process (startup and main turn ends). */
+const SPEND_SYNC_EVERY_MS = 600_000;
+/** One batch to the service may take this long. */
+const SPEND_POST_TIMEOUT_MS = 15_000;
+
+/**
+ * Per-session spend rows go to Corpags' spend page (`corp.spend`, lib/spendsync.ts): at startup and at
+ * a main turn's end, at most once in 10 minutes, one run at a time, never waited for. Not gated on the
+ * mod being on in the chat or on Corpags being left out of it: the page compares those chats too.
+ * A failure is retried by the next run and goes to the ledger once per process.
+ */
+function syncSpendSoon($: EngineInterface): void {
+  const c = S.cfg.corp;
+  const now = Date.now();
+  const sync = S.spendSync;
+  if (!c.enabled || !c.spend || !S.data || now - sync.at < SPEND_SYNC_EVERY_MS) return;
+  // A run left hanging (a reload, a lost answer) does not block the next one forever.
+  if (sync.runningSince > 0 && now - sync.runningSince < 3 * SPEND_SYNC_EVERY_MS) return;
+  sync.at = now;
+  sync.runningSince = now;
+  void runSpendSync($)
+    .catch(async (error: unknown) => {
+      if (sync.logged) return;
+      sync.logged = true;
+      await ledger($, { kind: 'error', text: `spend sync: ${errorText(error)}`.slice(0, 300) });
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      sync.runningSince = 0;
+    });
+}
+
+async function runSpendSync($: EngineInterface): Promise<void> {
+  const path = `${S.data}/spend-sync.json`;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(String(await $.fs.read(path)));
+  } catch {
+    raw = undefined; // first run
+  }
+  const state = spendState(raw);
+  const url = `${S.cfg.corp.url}/api/corp/spend`;
+  const io: SpendIo = {
+    list: (dir) => $.fs.list(dir),
+    read: async (file, range) => String(await $.fs.read(file, range)),
+    post: async (rows) => {
+      const res = await withTimeout(
+        $.http.fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ items: rows }) }),
+        (ms) => $.clock.sleep(ms),
+        SPEND_POST_TIMEOUT_MS,
+      );
+      if (res.ok) return pushAnswer(res.text);
+      const refused = refusedAsInvalid(res.status, res.text);
+      if (refused) return { refused };
+      throw new Error(`HTTP ${res.status}`);
+    },
+  };
+  const result = await syncSpend(io, state, {
+    ledgerDir: `${S.data}/ledger`,
+    projectsDir: `${S.home}/.claude/projects`,
+    current: { session: S.session, cwd: S.cwd },
+  });
+  if (result.changed) await $.fs.write(path, `${JSON.stringify(state)}\n`);
+  // Rows refused as invalid are passed over for good (the cursor moved): said in the ledger each time.
+  if (result.refused > 0) {
+    await ledger($, { kind: 'error', text: `spend sync: ${result.refused} row(s) refused as invalid, passed over: ${result.refusals[0] ?? ''}`.slice(0, 300) });
+  }
+  // Rows stored without some of their request slices (bad, repeated or past the service's cap).
+  if (result.droppedSlices > 0) {
+    await ledger($, { kind: 'error', text: `spend sync: ${result.droppedSlices} request slice(s) dropped by Corpags: ${result.dropped.join('; ')}`.slice(0, 300) });
+  }
+  if (result.error) throw new Error(result.error);
+}
+
 async function pressureNow(
   $: EngineInterface,
 ): Promise<{ pressure: Pressure; text: string; contextTokens?: number; rate: Rate }> {
   try {
     const usage = await $.session.usage();
+    sendLimits($, usage.rateLimits);
     const paced = budgetPressure(usage.rateLimits, Date.now());
     const pct = (kind: string): number | undefined => usage.rateLimits.find((w) => w.kind === kind)?.percentUsed;
     return {
       pressure: S.cfg.router.budgetAware ? paced.pressure : 0,
       text: describePressure(paced.windows),
       contextTokens: usage.context.tokens,
-      rate: { fiveHour: pct('five_hour'), sevenDay: pct('seven_day') },
+      rate: { fiveHour: pct('five_hour'), sevenDay: pct('seven_day'), ...otherWindows(usage.rateLimits) },
     };
   } catch {
     return { pressure: 0, text: '', rate: {} };
@@ -734,6 +967,7 @@ async function refreshCwd($: EngineInterface): Promise<void> {
     S.cwd = await projectRoot($);
     S.project = basename(S.cwd);
     if (S.cfgRaw !== undefined) setConfig(resolveConfig(withPathOverrides(S.cfgRaw, S.cwd, S.home)));
+    refreshCorpHold($);
   } catch {
     // keep the last known folder
   }
@@ -754,8 +988,9 @@ async function planSpawn(
   const remap = cfg.agents.enabled && !e.workflow && cfg.agents.remapFrom.includes(e.subagentType);
   const candidates = remap ? rankCandidates([...S.agents.values()], e.prompt, MAX_CANDIDATES, e.description) : [];
   // A workflow's agent keeps its script's prompt, so its brief is nobody's to improve.
-  // Fable mode: one model for every subagent, so no tier is asked and roles (which move tiers) rest.
-  const fixed = fixedModel(cfg);
+  // Fable mode with pinned helpers: one model for every subagent, so no tier is asked and roles
+  // (which move tiers) rest. With routed helpers (the default) a subagent is planned as without it.
+  const fixed = fixedModel(cfg, true);
   const judgeBrief = !e.workflow && (cfg.agents.brief !== 'off' || (cfg.router.roles !== 'off' && fixed === undefined));
   const questions: JevQuestions = {
     ...(cfg.router.subagents ? subagentQuestions(fixed !== undefined) : {}),
@@ -860,6 +1095,13 @@ async function planSpawn(
     }
   }
 
+  // The effort ceiling comes last, over whatever the role chose. Only for a task Jev read (its
+  // risk is known); the same task falls in the same half of the comparison every time.
+  let effortCap: EffortCap | undefined;
+  if (decision && signals) {
+    ({ decision, cap: effortCap } = capSubagentEffort(decision, { risky: signals.risky, pinned: pinnedEffort !== undefined, key: `${e.description}\n${e.prompt.slice(0, 2000)}` }, cfg));
+  }
+
   let prompt = e.prompt;
   if (agent && !ownName) prompt = withRolePreamble(agent, S.skills, e.prompt);
   if (cfg.agents.waitHint) prompt = withWaitNote(prompt);
@@ -874,6 +1116,7 @@ async function planSpawn(
     ...(scoped ? { scoped } : {}),
     ...(deny ? { deny } : {}),
     ...(explicit ? { explicit } : {}),
+    ...(effortCap ? { effortCap } : {}),
     model: fixed ?? (decision && !keepModel && !explicit ? (decision.light && cfg.router.lightSubagents === 'on' ? cfg.models.light : cfg.models[decision.tier]) : undefined),
     decision,
     agent,
@@ -1024,6 +1267,12 @@ async function noteUse($: EngineInterface, agent: AgentRecord): Promise<void> {
  * Maps a subagent whose first steps run before its spawn resolved onto that
  * spawn, by the task text its transcript opens with.
  */
+/** An ordinary subagent spawned without a plan (Fable mode tells it from a fork by this); bounded. */
+function rememberHelper(agentId: string): void {
+  S.helpers.add(agentId);
+  if (S.helpers.size > 200) S.helpers.delete(S.helpers.values().next().value as string);
+}
+
 async function claimPending($: EngineInterface, agentId: string): Promise<SubState | undefined> {
   const now = Date.now();
   S.pending = S.pending.filter((p) => now - p.at < 120_000);
@@ -1672,7 +1921,7 @@ async function forkBrief($: EngineInterface, pending: Handoff, words: number): P
  * paste prompt goes to the clipboard as with getctx. Prompts typed meanwhile
  * were held: they go in now, the first with the capsule.
  */
-function clearAndAttach($: EngineInterface, id: string, tokens: number, prompt: string): void {
+function clearAndAttach($: EngineInterface, id: string, tokens: number, prompt: string, auto = false): void {
   const from = S.session;
   S.clearing = { id, from };
   $.clock.after(300, () => {
@@ -1685,7 +1934,18 @@ function clearAndAttach($: EngineInterface, id: string, tokens: number, prompt: 
         failed = errorText(error);
       }
       S.clearing = undefined;
-      if (failed) {
+      if (failed && auto) {
+        // The held message goes on in this chat as it is; no clipboard dance the person did not ask for.
+        S.attachNext = undefined;
+        S.autoFreshBroken = true;
+        await ledger($, { kind: 'error', error: `auto fresh: /clear failed: ${failed}` });
+        $.ui.log(
+          L(
+            `jev-governor: автоочистка чата не удалась (${failed}); сообщение уходит в этот чат как есть. До перезапуска автоочистка выключена.`,
+            `jev-governor: the automatic clear failed (${failed}); the message goes to this chat as it is. Automatic clearing is off until a restart.`,
+          ),
+        );
+      } else if (failed) {
         S.attachNext = undefined;
         await ledger($, { kind: 'error', error: `fresh: /clear failed: ${failed}` });
         const copied = await copyText($, prompt);
@@ -1702,9 +1962,14 @@ function clearAndAttach($: EngineInterface, id: string, tokens: number, prompt: 
         );
       } else {
         S.attachNext = id;
-        await ledger($, { kind: 'handoff', text: 'chat cleared', handoff: { action: 'clear', id, tokens } });
+        await ledger($, { kind: 'handoff', text: auto ? 'chat cleared (auto)' : 'chat cleared', handoff: { action: 'clear', id, tokens, ...(auto ? { auto: true } : {}) } });
         $.ui.toast(
-          L(
+          auto
+            ? L(
+                `jev-governor: чат очищен автоматически; ваше сообщение ушло с капсулой ${id} (~${kTokens(tokens)} токенов). Полная история — по ссылке в капсуле.`,
+                `jev-governor: chat cleared automatically; your message went in with capsule ${id} (~${kTokens(tokens)} tokens). The full history is linked in the capsule.`,
+              )
+            : L(
             `jev-governor: чат очищен; капсула ${id} (~${kTokens(tokens)} токенов) подключится к вашему следующему сообщению`,
             `jev-governor: chat cleared; capsule ${id} (~${kTokens(tokens)} tokens) will attach to your next message`,
           ),
@@ -1749,6 +2014,7 @@ async function finishHandoff(
   note?: string,
   fresh = false,
   asked?: { briefVia: 'fork' | 'turn'; usage?: LedgerEntry['usage'] },
+  auto?: { newTopic: number },
 ): Promise<string> {
   const h = S.cfg.handoff;
   try {
@@ -1831,12 +2097,13 @@ async function finishHandoff(
         jev: record.jev,
         path,
         ...(fresh ? { fresh: true } : {}),
+        ...(auto ? { auto: true, newTopic: auto.newTopic } : {}),
         ...(asked ? { briefVia: asked.briefVia } : {}),
       },
       ...(asked?.usage ? { usage: asked.usage } : {}),
     });
     if (fresh) {
-      clearAndAttach($, id, record.tokens, prompt);
+      clearAndAttach($, id, record.tokens, prompt, auto !== undefined);
       return [
         L(
           `Капсула ${id}: ~${kTokens(record.tokens)} токенов вместо ${kTokens(sourceTokens)} в этом чате (ходов ${record.turns}; бриф ${record.brief ? 'да' : 'нет'}).`,
@@ -1900,6 +2167,79 @@ async function attachCommand($: EngineInterface, rest: string): Promise<string> 
     `Капсула ${target.id} («${target.title}», ~${kTokens(target.tokens)} токенов) будет подключена к вашему следующему сообщению.`,
     `Capsule ${target.id} ("${target.title}", ~${kTokens(target.tokens)} tokens) will attach to your next message.`,
   );
+}
+
+/**
+ * Auto fresh (`handoff.autoFresh`): a message on a large chat whose cache went cold, which Jev
+ * judges a new task, is held; the capsule is made without a brief (the cache is cold), the chat is
+ * cleared, and the message goes in with the capsule. Returns the note shown instead of the message,
+ * or undefined to let it through. Jev is asked only after the cheap checks pass.
+ */
+async function maybeAutoFresh($: EngineInterface, text: string, typed: boolean, attachments: boolean): Promise<string | undefined> {
+  const h = S.cfg.handoff;
+  const settings = { enabled: h.autoFresh && h.enabled, atTokens: h.autoFreshAtTokens, at: h.autoFreshAt };
+  if (!settings.enabled) return undefined;
+  let contextTokens: number | undefined;
+  try {
+    contextTokens = (await $.session.usage()).context.tokens ?? undefined;
+  } catch {
+    contextTokens = undefined;
+  }
+  const skip = autoFreshSkip(settings, {
+    typed,
+    text,
+    attachments,
+    active: active() && !shadow() && jevKey() !== undefined,
+    busy: S.handoff !== undefined || S.clearing !== undefined || S.autoFreshing,
+    cacheWarm: cacheWarm(),
+    contextTokens,
+    sinceLast: S.autoFreshAt === undefined ? Infinity : Date.now() - S.autoFreshAt,
+    clearBroken: S.autoFreshBroken,
+    followUp: isShortFollowUp(text),
+    handoffText: text.includes(BRIEF_MARKER) || CTX_REF.test(text),
+  });
+  if (skip) return undefined;
+  let messages: HistoryMessage[] = [];
+  try {
+    messages = (await $.session.messages()) as unknown as HistoryMessage[];
+  } catch {
+    messages = [];
+  }
+  const state = {
+    context: MAIN_STATE_CONTEXT,
+    project: S.project,
+    latest_user_request: clip(text, 3000, 600),
+    recent_conversation: recentHistory(messages, { maxTokens: 3500, maxMessages: 14, latest: text }),
+  };
+  const newTopicQuestion = mainQuestions().new_topic;
+  if (!newTopicQuestion) return undefined;
+  const asked = await askJev($, state, { new_topic: newTopicQuestion }, undefined, 'auto-fresh');
+  const p = asked ? noul(asked.response.answers, 'new_topic') : undefined;
+  if (!autoFreshGo(settings, p) || p === undefined) {
+    await ledger($, { kind: 'hint', text: clip(text, 160), newTopic: p, reasons: [`auto fresh: not a new task (${p === undefined ? 'no answer' : p.toFixed(2)})`, `context ${kTokens(contextTokens)}`] });
+    return undefined;
+  }
+  S.autoFreshing = true;
+  S.autoFreshAt = Date.now();
+  S.held.push(text);
+  $.clock.after(0, () => void runAutoFresh($, text, p, contextTokens));
+  return L(
+    `jev-governor: похоже, это новая задача, а чат большой (${kTokens(contextTokens)}) и его кэш остыл. Очищаю чат и переношу работу в капсулу; ваше сообщение уйдёт сразу после этого. Выключить: настройка handoff.autoFresh.`,
+    `jev-governor: this looks like a new task, and the chat is large (${kTokens(contextTokens)}) with a cold cache. Clearing it and carrying the work over in a capsule; your message goes right after. To turn this off: the handoff.autoFresh setting.`,
+  );
+}
+
+async function runAutoFresh($: EngineInterface, text: string, newTopic: number, contextTokens: number | undefined): Promise<void> {
+  const id = capsuleId(new Date(), Math.random());
+  try {
+    await finishHandoff($, id, clip(text, 300), undefined, `auto: new topic ${newTopic.toFixed(2)}, cache cold, context ${kTokens(contextTokens)}`, true, undefined, { newTopic });
+  } catch (error) {
+    await ledger($, { kind: 'error', error: `auto fresh: ${errorText(error)}` });
+  } finally {
+    S.autoFreshing = false;
+  }
+  // No capsule (nothing to carry, an error): the clear was never scheduled; the message goes here.
+  if (!S.clearing) await releaseHeld($);
 }
 
 /**
@@ -2178,7 +2518,8 @@ async function memoryScope($: EngineInterface): Promise<MemoryScope> {
     }
     dir = dir.slice(0, dir.lastIndexOf('/')) || '/';
   }
-  const nowhere = !root || root === '/' || root === S.home;
+  // A spare folder of the desktop app is no project: a chat left there has the person's memory only.
+  const nowhere = !root || root === '/' || root === S.home || isSpareRoot(root);
   const found = gitRoot || named || !nowhere ? projectId({ root: gitRoot ?? root, remote, named }) : undefined;
   S.memory.scope = { personal, root: gitRoot ?? root, ...(found ? { project: found.id, source: found.source } : {}) };
   S.memory.scopeFor = sig;
@@ -2261,6 +2602,7 @@ async function recallLayers($: EngineInterface, task: string, purpose: 'prompt' 
   try {
     const scope = await memoryScope($);
     const reg = await loadMemReg($);
+    const pruned = dropSpares(reg);
     let changed = scope.project ? noteProject(reg, { id: scope.project, root: scope.root, at: nowIso() }) : false;
     // A project met for the first time under this id: an older local memory of the same name the
     // registry already knows is folded in now, so this very chat reads it.
@@ -2289,7 +2631,7 @@ async function recallLayers($: EngineInterface, task: string, purpose: 'prompt' 
       S.memory.syncedAt = Date.now();
       changed = syncMemories(reg, found.users.value) || changed;
     }
-    if (changed) await saveMemReg($, reg);
+    if (changed || pruned) await saveMemReg($, reg);
     const layers: Layers = {
       personal: main ? personalNotes(got(found.personalAll, { facts: [], total: 0 }).facts, got(found.personalRecall, []), m.maxPersonal) : [],
       project: projectNotes(found.projectRecalls.flatMap((r) => got(r, []))),
@@ -2347,6 +2689,9 @@ async function withRecall<E extends { text: string; context?: readonly string[] 
   const task = recallTask(e.text);
   if (!task) return e;
   S.memory.recalledFor = S.session;
+  // The desktop app starts every chat in a spare folder and moves it to the chosen project before the
+  // first prompt; turn.start (which follows this hook) would see the move too late for the recall.
+  await refreshCwd($);
   const recalled = await recallLayers($, task, 'prompt');
   // Only a recall that reached the memory lets the mod refuse the model's own (tool.check).
   S.memory.recalledOk = recalled.error === undefined;
@@ -2364,7 +2709,60 @@ async function withRecall<E extends { text: string; context?: readonly string[] 
   if (add && recalled.block!.facts > 0) {
     $.ui.toast(L(`jev-governor: из памяти добавлено заметок: ${recalled.block!.facts}`, `jev-governor: ${recalled.block!.facts} note(s) recalled from memory`), { timeoutMs: 5000 });
   }
-  return add ? { ...e, context: [...(e.context ?? []), recalled.block!.text] } : e;
+  const withNotes = add ? { ...e, context: [...(e.context ?? []), recalled.block!.text] } : e;
+  return withCorp($, withNotes, task, recalled.block?.text);
+}
+
+/**
+ * The same first task put to the owner's corporations (Corpags, `corp.enabled`): their packet or
+ * brief follows the memory's notes. The notes already shown are named, so they are not repeated.
+ * A service that is away or slow costs the prompt nothing but the wait, and is said in the journal.
+ * Nothing is asked in a chat that switched them off (`/jevg corp off`).
+ */
+async function withCorp<E extends { text: string; context?: readonly string[] }>($: EngineInterface, e: E, task: string, notes: string | undefined): Promise<E> {
+  const c = S.cfg.corp;
+  if (!c.enabled || !active() || shadow() || S.chat.off || corpOff() || isExcluded(S.cfg, S.cwd, S.home)) return e;
+  const started = Date.now();
+  const entry = (ok: boolean, more: { facts?: number; chars?: number; error?: string; requestId?: string } = {}) =>
+    ledger($, {
+      kind: 'memory',
+      scope: 'main',
+      applied: ok,
+      text: clip(task, 160),
+      memory: {
+        action: 'corp',
+        for: 'prompt',
+        ok,
+        facts: more.facts ?? 0,
+        chars: more.chars ?? 0,
+        ms: Date.now() - started,
+        ...(more.error ? { error: clip(more.error, 200) } : {}),
+        ...(more.requestId ? { requestId: more.requestId } : {}),
+      },
+    });
+  try {
+    const told = modeToSend('mcp__corpags__consult', executors(), executorsInFile(S.cfgRaw));
+    const body = { message: e.text, cwd: S.cwd, depth: c.depth, client: 'claude-code', session: S.session ?? '', shownFactIds: shownIds(notes), ...(told ? { executors: told } : {}) };
+    const response = await withTimeout(
+      $.http.fetch(`${c.url}/api/corp/consult`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+      (ms) => $.clock.sleep(ms),
+      c.timeoutMs,
+    );
+    const consulted = response.ok ? parseConsult(response.text) : undefined;
+    if (!consulted) {
+      await saveRequest($, undefined);
+      await entry(false, { error: `HTTP ${response.status}` });
+      return e;
+    }
+    await saveRequest($, consulted.requestId);
+    const block = corpBlock(consulted, c.maxChars);
+    await entry(true, { facts: consulted.facts, chars: block.length, requestId: requestId(consulted.requestId) });
+    return { ...e, context: [...(e.context ?? []), block] };
+  } catch (error) {
+    await saveRequest($, undefined);
+    await entry(false, { error: errorText(error) });
+    return e;
+  }
 }
 
 /** A subagent's task with the project's notes on it appended (non-fork, long enough prompt). */
@@ -2411,24 +2809,27 @@ function syncMemorySession(): void {
   S.memory.readFor = S.session;
   S.memory.readKeys = [];
   S.memory.readSummary = '';
+  S.memory.readLast = undefined;
   S.memory.readLoaded = false;
   S.memory.turnsSince = 0;
   S.memory.saveFailUntil = 0;
+  S.memory.missed = false;
 }
 
 async function loadRead($: EngineInterface): Promise<void> {
   syncMemorySession();
   if (S.memory.readLoaded) return;
   S.memory.readLoaded = true;
-  const saved = (await readJson($, `${outputsDir()}/memory-read.json`).catch(() => undefined)) as { keys?: unknown; summary?: unknown } | undefined;
+  const saved = (await readJson($, `${outputsDir()}/memory-read.json`).catch(() => undefined)) as { keys?: unknown; summary?: unknown; last?: unknown } | undefined;
   if (Array.isArray(saved?.keys)) S.memory.readKeys = saved.keys.filter((k): k is string => typeof k === 'string').slice(-AUTOSAVE_KEYS);
   if (typeof saved?.summary === 'string') S.memory.readSummary = saved.summary;
+  S.memory.readLast = readMark(saved?.last);
 }
 
 async function storeRead($: EngineInterface): Promise<void> {
   S.memory.readKeys = S.memory.readKeys.slice(-AUTOSAVE_KEYS);
   await $.fs
-    .write(`${outputsDir()}/memory-read.json`, JSON.stringify({ keys: S.memory.readKeys, summary: S.memory.readSummary }))
+    .write(`${outputsDir()}/memory-read.json`, JSON.stringify({ keys: S.memory.readKeys, summary: S.memory.readSummary, ...(S.memory.readLast ? { last: S.memory.readLast } : {}) }))
     .catch(() => undefined);
 }
 
@@ -2450,9 +2851,15 @@ type SaveRun = { text: string; saved: number; offered: number; turns: number; ok
 async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manual' | 'handoff'): Promise<SaveRun> {
   const none = (text: string, ok = true): SaveRun => ({ text, saved: 0, offered: 0, turns: 0, ok });
   const m = S.cfg.memory;
-  if (S.memory.saving) return none(L('Уже идёт.', 'Already running.'));
+  if (S.memory.saving) {
+    // What this reading would have taken may lie beyond the one running: it is owed once that one ends.
+    if (why === 'idle' || why === 'turns') S.memory.missed = true;
+    return none(L('Уже идёт.', 'Already running.'));
+  }
   S.memory.saving = true;
   const started = Date.now();
+  // Turns finished while this reading runs are not in it: they stay counted for the next one.
+  const countedAtStart = S.memory.turnsSince;
   let turnsRead = 0;
   try {
     if (!autoSaveOn()) return none(L('Автосохранение выключено или чат не подходит (исключённый проект, наблюдение).', 'Autosave is off or this chat does not qualify (excluded project, shadow mode).'));
@@ -2460,8 +2867,12 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
     const messages = (await $.session.messages()) as unknown as CapsuleMessage[];
     const skeleton = buildSkeleton(messages, S.cwd);
     const seen = new Set(S.memory.readKeys);
-    const fresh = skeleton.turns.filter((t) => realTurn(t) && !ownPrompt(t.user));
-    let unread = fresh.filter((t) => !seen.has(turnKey(t)));
+    const fresh = skeleton.turns.filter((t) => !ownPrompt(t.user));
+    // Beside the unread turns worth reading, the last turn read is read again when it went on since
+    // (a hand-back of a background agent continues it under the same prompt, maybe with a short
+    // "Both passed."): else the note keeps its interim state.
+    const picked = turnsToRead(fresh, seen, S.memory.readLast, realTurn);
+    let unread = picked.turns;
     // A long chat met for the first time (a resume, the mod switched on late): the newest turns are the
     // ones worth reading; the older backlog is let go instead of costing a reading per turn for a while.
     if (unread.length > AUTOSAVE_BACKLOG) {
@@ -2469,7 +2880,11 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
       unread = unread.slice(-AUTOSAVE_BACKLOG);
     }
     const summary = skeleton.summary && skeleton.summary !== S.memory.readSummary ? skeleton.summary : undefined;
-    if (unread.length === 0 && !summary) return none(L('Нечего читать: новых ходов нет.', 'Nothing to read: no new turns.'));
+    if (unread.length === 0 && !summary) {
+      // The turns counted were the harness's or already read: no reading is owed for them.
+      S.memory.turnsSince = Math.max(0, S.memory.turnsSince - countedAtStart);
+      return none(L('Нечего читать: новых ходов нет.', 'Nothing to read: no new turns.'));
+    }
     const scope = await memoryScope($);
     const reg = await loadMemReg($);
     if (scope.project && noteProject(reg, { id: scope.project, root: scope.root, at: nowIso() })) await saveMemReg($, reg);
@@ -2490,9 +2905,10 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
     const newest = (a: MnemaFact, b: MnemaFact): number => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt);
     const ownNote = projectFacts.find((f) => f.tags.includes(ownTag));
     // What the model is shown and what repeats are checked against: the person's facts, then the project's, newest first.
-    const known: (KnownFact & { memory: string })[] = [
-      ...personalFacts.filter((f) => !isSessionNote(f)).sort(newest).map((f) => ({ id: f.id, text: f.text, scope: 'personal', memory: scope.personal })),
-      ...projectFacts.filter((f) => !isSessionNote(f)).sort(newest).map((f) => ({ id: f.id, text: f.text, scope: 'project', memory: scope.project ?? '' })),
+    const shownFact = (f: MnemaFact, layer: 'personal' | 'project', memory: string): KnownFact & ShownFact => ({ id: f.id, text: f.text, scope: layer, memory, pinned: f.pinned, importance: f.importance?.level });
+    const known: (KnownFact & ShownFact)[] = [
+      ...personalFacts.filter((f) => !isSessionNote(f)).sort(newest).map((f) => shownFact(f, 'personal', scope.personal)),
+      ...projectFacts.filter((f) => !isSessionNote(f)).sort(newest).map((f) => shownFact(f, 'project', scope.project ?? '')),
     ];
     const others = reg.projects.filter((p) => p !== self);
     const clean = (text: string): string => redact(text).text;
@@ -2503,6 +2919,7 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
       known,
       projects: scope.project ? others.map((p) => p.name) : [],
       session: m.sessionNotes ? ownNote?.text : undefined,
+      again: picked.again,
       maxFacts: m.autoSaveMaxFacts,
       clean,
     });
@@ -2565,18 +2982,18 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
         $,
         async (api) => {
           const otherFacts = new Map<string, MnemaFact[]>();
+          const shown = known.slice(0, SHOWN_FACTS);
           for (const c of candidates) {
             const other = c.project ? others.find((p) => p.name === c.project) : undefined;
             const target = c.scope === 'personal' ? scope.personal : (other?.id ?? scope.project!);
             // A project the chat is not in: its stored facts are read once, so the same thing is not saved there twice.
             if (other && !otherFacts.has(other.id)) otherFacts.set(other.id, (await api.facts(other.id, { limit: 300 })).facts);
-            if (other && otherFacts.get(other.id)!.some((f) => sameFact(f.text, c.text))) continue;
-            await api.addFact(target, { text: c.text, type: c.type, tags: ['auto'], importance: c.importance });
-            if (c.replaces) {
-              const old = known.find((k) => k.id === c.replaces);
-              if (old?.memory) await api.patchFact(old.memory, c.replaces, { status: 'superseded' }).catch(() => undefined);
-            }
-            saved.push(c);
+            const held = (other ? otherFacts.get(other.id)! : target === scope.personal ? personalFacts : projectFacts).filter((f) => !isSessionNote(f));
+            // `replaces` retires only a fact shown, of the same memory, not pinned and not core; a copy is not added twice.
+            const plan = planSave(c, target, shown, held);
+            if (plan.add) await api.addFact(target, { text: c.text, type: c.type, tags: ['auto'], importance: c.importance });
+            if (plan.retire) await api.patchFact(target, plan.retire, { status: 'superseded' }).catch(() => undefined);
+            if (plan.add) saved.push(c);
           }
           if (note && scope.project) {
             if (ownNote) {
@@ -2597,13 +3014,15 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
     }
     // Read for good once everything is in (or the model found nothing); else the turns are read again.
     if (!failed) {
-      for (const t of built.used) S.memory.readKeys.push(turnKey(t));
+      for (const t of built.used) if (!seen.has(turnKey(t))) S.memory.readKeys.push(turnKey(t));
+      const lastUsed = built.used.at(-1);
+      if (lastUsed) S.memory.readLast = markOf(lastUsed);
       if (summary && built.summaryUsed) S.memory.readSummary = summary;
       await storeRead($);
     } else {
       S.memory.saveFailUntil = Date.now() + AUTOSAVE_RETRY_MS;
     }
-    S.memory.turnsSince = failed ? S.memory.turnsSince : Math.max(0, unread.length - built.used.length);
+    if (!failed) S.memory.turnsSince = Math.max(0, S.memory.turnsSince - countedAtStart) + Math.max(0, unread.length - built.used.length);
     const personal = saved.filter((c) => c.scope === 'personal').length;
     const elsewhere = saved.filter((c) => c.project).length;
     await ledger($, {
@@ -2638,7 +3057,22 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
     return none(errorText(error), false);
   } finally {
     S.memory.saving = false;
+    // A reading skipped as busy while this one ran (the quiet-stretch one, say): one more quiet-stretch
+    // reading for the turns still unread, unless one is set already.
+    if (S.memory.missed) {
+      S.memory.missed = false;
+      if (S.memory.turnsSince > 0 && !S.memory.idleSave && autoSaveOn()) armIdleSave($);
+    }
   }
+}
+
+/** The quiet-stretch reading: `memory.autoSaveIdleMinutes` from now, of the turns counted by then. */
+function armIdleSave($: EngineInterface): void {
+  S.memory.idleSave?.cancel();
+  S.memory.idleSave = $.clock.after(S.cfg.memory.autoSaveIdleMinutes * 60_000, () => {
+    S.memory.idleSave = undefined;
+    if (S.memory.turnsSince > 0 && Date.now() >= S.memory.saveFailUntil) void saveFromDialog($, 'idle');
+  });
 }
 
 /** After a finished main turn: counts it, saves every few turns, and again after a quiet stretch. */
@@ -2647,22 +3081,15 @@ function noteTurnForMemory($: EngineInterface): void {
   syncMemorySession();
   S.memory.turnsSince++;
   S.memory.lastTurnAt = Date.now();
-  S.memory.idleSave?.cancel();
-  S.memory.idleSave = undefined;
-  const m = S.cfg.memory;
-  const run = (why: 'turns' | 'idle'): void => {
-    if (Date.now() < S.memory.saveFailUntil) return;
-    void saveFromDialog($, why);
-  };
-  if (S.memory.turnsSince >= m.autoSaveEveryTurns) {
-    // Not from inside turn.complete (the turn waits on it): just after it.
-    $.clock.after(2000, () => run('turns'));
-    return;
+  // Not from inside turn.complete (the turn waits on it): just after it.
+  if (S.memory.turnsSince >= S.cfg.memory.autoSaveEveryTurns) {
+    $.clock.after(2000, () => {
+      if (Date.now() >= S.memory.saveFailUntil) void saveFromDialog($, 'turns');
+    });
   }
-  S.memory.idleSave = $.clock.after(m.autoSaveIdleMinutes * 60_000, () => {
-    S.memory.idleSave = undefined;
-    if (S.memory.turnsSince > 0) run('idle');
-  });
+  // The quiet-stretch reading is set after every turn, also after one that starts a reading: a turn
+  // finished while that one runs (or one it skipped as busy) is still read once the chat goes quiet.
+  armIdleSave($);
 }
 
 /** The registry in one line: specialists on, of the limit, and why the others are off. */
@@ -2928,8 +3355,10 @@ async function startUi($: EngineInterface): Promise<string> {
 
 /**
  * `/jevg chat on|off`: the mod does nothing in this chat (no routing, compaction, trimming, requests to Jev).
- * `/jevg chat fable | fable:<effort> | default | auto`: this chat's own Fable mode, over the settings: on (with
- * its own maximum effort when given), off as if the setting were off, or following the settings again.
+ * `/jevg chat fable | fable:<effort> | fable:call | default | auto`: this chat's own Fable, over the settings:
+ * everything on Fable (with its own maximum effort when given), Fable on call (the advisor agent), no
+ * Fable at all, or following the settings again.
+ * `/jevg chat contractors claude|providers|auto`: who plays the Corpags contractors in this chat.
  * `/jevg idle on|off`: compact this chat after a pause even when the setting is off. Both belong to the chat.
  */
 async function chatCommand($: EngineInterface, which: 'chat' | 'idle', arg: string): Promise<string> {
@@ -2937,14 +3366,28 @@ async function chatCommand($: EngineInterface, which: 'chat' | 'idle', arg: stri
   const fableLine = (): string => {
     const own = S.chat.fable;
     const name = modelLabel(S.cfg.fable.model);
-    if (!own) return `Fable mode: as in the settings (${S.cfg.fable.enabled ? `on, ${name}, effort up to ${S.cfg.fable.maxEffort}` : 'off'})`;
+    const file = S.fileFable.enabled ? `everything on ${name}, effort up to ${S.fileFable.maxEffort}` : S.fileFable.advisor ? `on call, the ${name} advisor` : 'off';
+    if (!own) return `Fable: as in the settings (${file})`;
     // The model is the settings' own (`fable.model`), also while the mode is off there.
-    return own.on
-      ? `Fable mode: ON in this chat on ${name}, effort up to ${S.cfg.fable.maxEffort}${own.maxEffort ? '' : ' (the settings\' maximum)'}`
-      : `Fable mode: OFF in this chat${S.fileFable.enabled ? ' (on in the settings)' : ''}`;
+    if (own.on) return `Fable: everything on ${name} in this chat, effort up to ${S.cfg.fable.maxEffort}${own.maxEffort ? '' : ' (the settings\' maximum)'}`;
+    return own.advisor ? `Fable: on call in this chat (the ${name} advisor)` : `Fable: OFF in this chat${S.fileFable.enabled || S.fileFable.advisor ? ' (on in the settings)' : ''}`;
+  };
+  const executorsLine = (): string => {
+    const mode = executors();
+    const who = mode === 'fable' ? 'Fable subagents (the Fable mode)' : mode === 'claude' ? 'Claude subagents' : 'agents of other providers';
+    return `contractors: ${who}${S.chat.executors && !S.cfg.fable.enabled ? ' in this chat' : ''}`;
   };
   const show = (): string =>
-    `This chat: mod ${S.chat.off ? 'OFF' : 'on'}; compaction after a pause ${S.cfg.compaction.onReturn ? 'on (setting)' : S.chat.idle ? 'on (this chat)' : 'off'}; ${fableLine()}.`;
+    `This chat: mod ${S.chat.off ? 'OFF' : 'on'}; compaction after a pause ${S.cfg.compaction.onReturn ? 'on (setting)' : S.chat.idle ? 'on (this chat)' : 'off'}; ${fableLine()}; ${executorsLine()}.`;
+  const own = which === 'chat' ? parseChatExecutors(arg) : undefined;
+  if (own !== undefined) {
+    const { executors: _was, ...rest } = S.chat;
+    S.chat = own === 'auto' ? rest : { ...rest, executors: own };
+    await saveChat($);
+    await ledger($, { kind: 'chat', text: `/jevg chat ${arg}`, reasons: [executorsLine()] });
+    const note = S.cfg.fable.enabled && own !== 'auto' ? ` While the Fable mode is on, ${S.cfg.fable.helpers === 'fable' ? 'Fable' : 'Claude'} subagents play them; this choice counts after it.` : '';
+    return `${show()}${note}${S.chat.off ? ' The mod is off in this chat: it applies after /jevg chat on.' : ''}`;
+  }
   // This chat's own Fable mode, whatever the settings say: fable, fable:<effort>, default; auto follows the settings again.
   const fable = which === 'chat' ? parseChatFable(arg) : undefined;
   if (fable !== undefined) {
@@ -2955,13 +3398,13 @@ async function chatCommand($: EngineInterface, which: 'chat' | 'idle', arg: stri
     await ledger($, {
       kind: 'chat',
       text: `/jevg chat ${arg}`,
-      reasons: [`chat ${S.chat.off ? 'off' : 'on'}, idle ${S.chat.idle ? 'on' : 'off'}, fable ${S.chat.fable ? (S.chat.fable.on ? `on${S.chat.fable.maxEffort ? ` (up to ${S.chat.fable.maxEffort})` : ''}` : 'off') : 'as in the settings'}`],
+      reasons: [`chat ${S.chat.off ? 'off' : 'on'}, idle ${S.chat.idle ? 'on' : 'off'}, fable ${S.chat.fable ? (S.chat.fable.on ? `on${S.chat.fable.maxEffort ? ` (up to ${S.chat.fable.maxEffort})` : ''}` : S.chat.fable.advisor ? 'on call' : 'off') : 'as in the settings'}`],
     });
     const next = S.chat.off ? ' The mod is off in this chat: it applies after /jevg chat on.' : ' It applies from the next turn; the first turn on another model rewrites the prompt cache once.';
     return `${show()}${next}`;
   }
   if (arg !== 'on' && arg !== 'off') {
-    return `${show()}\nUsage: /jevg ${which} on|off${which === 'chat' ? ' | fable | fable:<low|medium|high|xhigh|max> | default | auto' : ''}`;
+    return `${show()}\nUsage: /jevg ${which} on|off${which === 'chat' ? ' | fable | fable:<low|medium|high|xhigh|max> | fable:call | default | auto | contractors claude|providers|auto' : ''}`;
   }
   const on = arg === 'on';
   if (which === 'chat') {
@@ -2980,9 +3423,44 @@ async function chatCommand($: EngineInterface, which: 'chat' | 'idle', arg: stri
     scheduleIdle($);
   }
   await saveChat($);
+  // Corpags's tools and instructions follow the chat's switch on or off (corp-off holds only while the mod works here).
+  refreshCorpHold($);
   await applyAutoWindow($, false);
   await ledger($, { kind: 'chat', text: `/jevg ${which} ${arg}`, reasons: [`chat ${S.chat.off ? 'off' : 'on'}, idle ${S.chat.idle ? 'on' : 'off'}`] });
   return `${show()}${which === 'chat' && !on ? ' Nothing is sent to Jev and nothing is changed until /jevg chat on.' : ''}`;
+}
+
+/**
+ * `/jevg corp on|off`: the owner's corporations (Corpags) out of this chat entirely, or back in. Off: no
+ * consult at its first task, no Corpags tools for the model or its subagents (`tool.list`), no Corpags
+ * instructions in the prompt (`prompt.section`). Belongs to the chat, kept like `/jevg chat`; the
+ * settings' `corp.enabled` is not touched. `/jevg corp` shows the state.
+ */
+async function corpCommand($: EngineInterface, arg: string): Promise<string> {
+  await loadConfig($, false);
+  const state = (): string =>
+    S.chat.corpOff
+      ? L('Корпорации (Corpags) в этом чате: ВЫКЛЮЧЕНЫ: ни брифа, ни инструментов, ни инструкций. Вернуть: /jevg corp on.', 'Corpags in this chat: OFF: no brief, no tools, no instructions. Back: /jevg corp on.')
+      : L(
+          `Корпорации (Corpags) в этом чате: включены${S.cfg.corp.enabled ? '' : ' (бриф на старте выключен настройкой corp.enabled)'}. Выключить: /jevg corp off.`,
+          `Corpags in this chat: on${S.cfg.corp.enabled ? '' : ' (the brief at the start is off in the setting corp.enabled)'}. Switch off: /jevg corp off.`,
+        );
+  const ask = parseCorpArg(arg);
+  if (ask === undefined) return `${state()}\nUsage: /jevg corp on|off`;
+  if (ask === 'show') return state();
+  if (ask === 'off') {
+    S.chat = { ...S.chat, corpOff: true };
+  } else {
+    const { corpOff: _was, ...rest } = S.chat;
+    S.chat = rest;
+  }
+  await saveChat($);
+  refreshCorpHold($);
+  await ledger($, { kind: 'chat', text: `/jevg corp ${ask}`, reasons: [`corpags ${ask}`] });
+  const held = active() ? '' : L(' Мод выключен в этом чате: сработает после /jevg chat on.', ' The mod is off in this chat: it applies after /jevg chat on.');
+  return ask === 'off'
+    ? `${state()} ${L('Со следующего хода.', 'From the next turn.')}${held}`
+    : `${state()} ${L('Инструменты вернутся со следующего хода, инструкции с новым чатом или сжатием.', 'The tools come back at the next turn, the instructions with a new chat or a compaction.')}${held}`;
 }
 
 async function statusReport($: EngineInterface): Promise<string> {
@@ -2991,24 +3469,32 @@ async function statusReport($: EngineInterface): Promise<string> {
   const prev = S.route.previous;
   const lines = [
     `jev-governor ${cfg.enabled ? (S.chat.off ? 'OFF in this chat (/jevg chat on)' : `ON (${shadow() ? L('наблюдение', 'shadow') : 'active'})`) : 'OFF'} · key ${S.key ? 'found' : 'MISSING'} · Jev ${cfg.jev.model}${isExcluded(cfg, S.cwd, S.home) ? L(' · проект исключён: к Jev ничего не уходит', ' · project excluded: nothing is sent to Jev') : ''}`,
-    ...(S.chat.fable && !S.chat.fable.on && S.fileFable.enabled
-      ? [L('режим Fable выключен в этом чате (/jevg chat auto — как в настройках)', 'Fable mode is off in this chat (/jevg chat auto follows the settings)')]
+    ...(S.chat.fable && !S.chat.fable.on && !S.chat.fable.advisor && (S.fileFable.enabled || S.fileFable.advisor)
+      ? [L('Fable выключен в этом чате (/jevg chat auto — как в настройках)', 'Fable is off in this chat (/jevg chat auto follows the settings)')]
       : []),
+    ...(S.chat.corpOff ? [L('Corpags выключен в этом чате (/jevg corp on)', 'Corpags is off in this chat (/jevg corp on)')] : []),
     ...(cfg.fable.enabled
       ? [
           L(
-            `режим Fable: всё идёт на ${modelLabel(cfg.fable.model)} (${cfg.fable.model}), Jev выбирает только усилие (не выше ${cfg.fable.maxEffort})${S.chat.fable ? ' — выбор этого чата' : ''}`,
-            `Fable mode: everything runs on ${modelLabel(cfg.fable.model)} (${cfg.fable.model}), Jev picks only the effort (at most ${cfg.fable.maxEffort})${S.chat.fable ? ' — this chat\'s own choice' : ''}`,
+            `режим Fable: ${cfg.fable.helpers === 'fable' ? 'всё идёт' : 'главный чат и его форки идут'} на ${modelLabel(cfg.fable.model)} (${cfg.fable.model}), Jev выбирает только усилие (не выше ${cfg.fable.maxEffort})${cfg.fable.helpers === 'fable' ? '' : '; helpers routed (субагенты по сложности)'}${S.chat.fable ? ' — выбор этого чата' : ''}`,
+            `Fable mode: ${cfg.fable.helpers === 'fable' ? 'everything runs' : 'the main chat and its forks run'} on ${modelLabel(cfg.fable.model)} (${cfg.fable.model}), Jev picks only the effort (at most ${cfg.fable.maxEffort})${cfg.fable.helpers === 'fable' ? '' : '; helpers routed (subagents by difficulty)'}${S.chat.fable ? ' — this chat\'s own choice' : ''}`,
           ),
         ]
-      : []),
+      : advisorOn(cfg)
+        ? [
+            L(
+              `Fable по вызову: советник ${modelLabel(cfg.fable.model)} (jev-governor:fable-advisor), без лимита, вызовы в журнале${S.chat.fable ? ' — выбор этого чата' : ''}`,
+              `Fable on call: the ${modelLabel(cfg.fable.model)} advisor (jev-governor:fable-advisor), no cap, calls in the journal${S.chat.fable ? ' — this chat\'s own choice' : ''}`,
+            ),
+          ]
+        : []),
     `routing: main model ${cfg.fable.enabled ? 'fixed' : cfg.router.mainModel ? (cfg.router.mainDowngrade ? 'on' : 'on (to Opus only, never down to Sonnet)') : 'off'}, main effort ${cfg.router.mainEffort ? 'on' : 'off'}, subagents ${cfg.router.subagents ? 'on' : 'off'}; compaction ${cfg.compaction.enabled ? `on (at ${Math.round(cfg.compaction.compactAtTokens / 1000)}k${cfg.compaction.archive ? ', archive' : ''})` : 'off'}; handoff ${cfg.handoff.enabled ? 'on' : 'off'}`,
     `last: ${S.route.lastModel ? displayModel(S.route.lastModel) : '—'}${prev ? ` · ${prev.effort}` : ''} · budget ${budget.text || 'n/a'} (pressure ${budget.pressure})`,
     `${registryLine()} (/jevg agents)`,
     `data: ${S.data}`,
     L(
-      'commands: /jevg status | on | off | chat on|off|fable[:effort]|default|auto | idle on|off | memory [on|off|save|test] | ui | reload | fresh [--brief|--nobrief] [фокус] | getctx [--brief|--nobrief] [фокус] | ctx [list|<id>]',
-      'commands: /jevg status | on | off | chat on|off|fable[:effort]|default|auto | idle on|off | memory [on|off|save|test] | ui | reload | fresh [--brief|--nobrief] [focus] | getctx [--brief|--nobrief] [focus] | ctx [list|<id>]',
+      'commands: /jevg status | on | off | chat on|off|fable[:effort]|fable:call|default|auto | idle on|off | corp [on|off] | memory [on|off|save|test] | ui | reload | fresh [--brief|--nobrief] [фокус] | getctx [--brief|--nobrief] [фокус] | ctx [list|<id>]',
+      'commands: /jevg status | on | off | chat on|off|fable[:effort]|fable:call|default|auto | idle on|off | corp [on|off] | memory [on|off|save|test] | ui | reload | fresh [--brief|--nobrief] [focus] | getctx [--brief|--nobrief] [focus] | ctx [list|<id>]',
     ),
   ];
   return lines.join('\n');
@@ -3039,22 +3525,26 @@ async function bindSession($: EngineInterface, starting: boolean): Promise<void>
     await applyAutoWindow($, true);
     await restoreRoute($);
     await restoreChat($);
+    await restoreRequest($);
     await applyAutoWindow($, false);
     await loadRegistry($);
     await registerAll($);
+    await registerCore($);
+    await registerMcpTool($);
     void pruneOutputs($);
     void pruneCapsules($);
+    syncSpendSoon($);
     // A resumed session that idled past the cache TTL: compact before the first prompt.
     if (starting) void compactIdle($, 'resumed session');
     await $.command.register({
       name: 'jevg',
       description: L(
-        'jev-governor: status, on, off, chat on|off (this chat only), chat fable[:effort]|default|auto (Fable mode in this chat), idle on|off (compact after a pause in this chat), agents [merge], ui, reload; fresh — продолжить в этом окне с чистым чатом и капсулой; getctx — капсула для нового чата, ctx — подключить её',
-        'jev-governor: status, on, off, chat on|off (this chat only), chat fable[:effort]|default|auto (Fable mode in this chat), idle on|off (compact after a pause in this chat), agents [merge], ui, reload; fresh — continue in this window with a clean chat and a capsule; getctx — a capsule for a new chat; ctx — attach it',
+        'jev-governor: status, on, off, chat on|off (this chat only), chat fable[:effort]|fable:call|default|auto (Fable in this chat: everything, on call, none), idle on|off (compact after a pause in this chat), corp on|off (Corpags in this chat), agents [merge], ui, reload; fresh — продолжить в этом окне с чистым чатом и капсулой; getctx — капсула для нового чата, ctx — подключить её',
+        'jev-governor: status, on, off, chat on|off (this chat only), chat fable[:effort]|fable:call|default|auto (Fable in this chat: everything, on call, none), idle on|off (compact after a pause in this chat), corp on|off (Corpags in this chat), agents [merge], ui, reload; fresh — continue in this window with a clean chat and a capsule; getctx — a capsule for a new chat; ctx — attach it',
       ),
       argumentHint: L(
-        '[status|on|off|chat on|off|fable[:effort]|default|auto|idle on|off|agents [merge]|ui|reload|fresh [фокус]|getctx [фокус]|ctx [list|id]]',
-        '[status|on|off|chat on|off|fable[:effort]|default|auto|idle on|off|agents [merge]|ui|reload|fresh [focus]|getctx [focus]|ctx [list|id]]',
+        '[status|on|off|chat on|off|fable[:effort]|fable:call|default|auto|idle on|off|corp [on|off]|agents [merge]|ui|reload|fresh [фокус]|getctx [фокус]|ctx [list|id]]',
+        '[status|on|off|chat on|off|fable[:effort]|fable:call|default|auto|idle on|off|corp [on|off]|agents [merge]|ui|reload|fresh [focus]|getctx [focus]|ctx [list|id]]',
       ),
     });
     $.clock.every(8000, () => {
@@ -3088,6 +3578,7 @@ async function rebindConversation($: EngineInterface): Promise<void> {
   await refreshCwd($);
   await restoreRoute($);
   await restoreChat($);
+  await restoreRequest($);
   await applyAutoWindow($, false);
 }
 
@@ -3102,10 +3593,17 @@ function resetConversation(): void {
   applyChatFable();
   S.turn = undefined;
   S.subs.clear();
+  S.helpers.clear();
   S.pending = [];
   S.calls.clear();
+  // The agent limit's own count belongs to the conversation that ended.
+  S.agentCalls.clear();
+  S.agentsLive.clear();
   S.mainTurns = 0;
   S.hintTurn = -Infinity;
+  S.checks.clear();
+  S.advisedAt = 0;
+  S.nudgedTurn = -Infinity;
   S.lastMainStepAt = undefined;
   S.jevFailures = 0;
 }
@@ -3173,11 +3671,587 @@ async function logDeferredTools($: EngineInterface): Promise<void> {
 }
 
 
+// ------------------------------------------------------- MCP on demand --
+
+/**
+ * The MCP settings. The engine connects its servers before the session is bound, so before that
+ * the config file is read directly (without the per-folder overrides, which need the session).
+ */
+async function mcpConfig($: EngineInterface): Promise<McpConfig> {
+  if (S.data && boundHere) return S.cfg.enabled ? S.cfg.tools : { ...S.cfg.tools, mcpOnDemand: false };
+  const home = (await $.env.get('HOME')) ?? '';
+  const data = (await $.env.get('JEV_GOVERNOR_HOME')) || `${home}/.claude/jev-governor`;
+  let raw: unknown;
+  try {
+    raw = await readJson($, `${data}/config.json`);
+  } catch {
+    raw = undefined;
+  }
+  const cfg = resolveConfig(raw);
+  return cfg.enabled ? cfg.tools : { ...cfg.tools, mcpOnDemand: false };
+}
+
+/** The servers seen in all chats (store `mcp-catalog`), read once; one promise for raises that come together. */
+let mcpCatalogLoad: Promise<McpCatalog> | undefined;
+function mcpCatalog($: EngineInterface): Promise<McpCatalog> {
+  if (S.mcp.catalog) return Promise.resolve(S.mcp.catalog);
+  mcpCatalogLoad ??= (async () => {
+    let saved: unknown;
+    try {
+      saved = await $.store.get('mcp-catalog');
+    } catch {
+      saved = undefined;
+    }
+    S.mcp.catalog = saved && typeof saved === 'object' && !Array.isArray(saved) ? { ...(saved as McpCatalog) } : {};
+    return S.mcp.catalog;
+  })();
+  return mcpCatalogLoad;
+}
+
+async function saveMcpCatalog($: EngineInterface): Promise<void> {
+  try {
+    if (S.mcp.catalog) await $.store.set('mcp-catalog', S.mcp.catalog);
+  } catch {
+    // Kept in memory; the next change writes it again.
+  }
+}
+
+/** The model's one tool for the held servers; registered when the on-demand mode is on. */
+async function registerMcpTool($: EngineInterface): Promise<void> {
+  if (!S.cfg.enabled || !S.cfg.tools.mcpOnDemand) return;
+  try {
+    await $.tool.register({ name: MCP_TOOL, description: MCP_TOOL_DESCRIPTION, inputSchema: MCP_TOOL_SCHEMA as unknown as Record<string, unknown>, isDeferred: false });
+  } catch {
+    // Without the tool the held servers stay held for this chat; the next chat registers it again.
+  }
+}
+
+/**
+ * The servers with ready recipes in mcp-recipes, read from its catalog file at each call (a small file,
+ * rewritten by its onboarding at any time); none when `tools.mcpRecipes` is off or the file is missing.
+ */
+async function mcpRecipeIndex($: EngineInterface): Promise<RecipeIndex> {
+  const path = S.cfg.tools.mcpRecipes;
+  if (!path) return {};
+  return recipeIndex(await readJson($, expandHome(path, S.home)));
+}
+
+/** The other servers each mcp-recipes recipe reaches, by recipe id, from the same catalog file. */
+async function mcpRecipeReaches($: EngineInterface): Promise<Record<string, string[]>> {
+  const path = S.cfg.tools.mcpRecipes;
+  if (!path) return {};
+  return recipeReaches(await readJson($, expandHome(path, S.home)));
+}
+
+/** What the model's `mcp_servers` call answers. */
+async function mcpToolCall($: EngineInterface, input: { action?: unknown; server?: unknown; description?: unknown }): Promise<string> {
+  const catalog = await mcpCatalog($);
+  const notes = S.cfg.tools.mcpNotes;
+  const action = typeof input.action === 'string' ? input.action : 'list';
+  if (action === 'list') {
+    const recipes = await mcpRecipeIndex($);
+    if (!corpOff()) return catalogText(catalog, S.mcp.held, S.mcp.connected, notes, recipes);
+    return `${catalogText(withoutCorpEntries(catalog), S.mcp.held, S.mcp.connected, notes, recipes)}\n\n${CORP_OFF_NOTE}`;
+  }
+  const asked = typeof input.server === 'string' ? input.server : '';
+  if (corpOff() && isCorpServer(asked)) return CORP_OFF_NOTE;
+  const found = findServer(catalog, asked);
+  if (!found) {
+    return `No configured MCP server matches "${asked}". ${asked ? 'It is new: ask the owner whether to add it (a question with options) before installing it.' : 'Give `server`.'} Call action "list" for the approved ones.`;
+  }
+  const [name, entry] = found;
+  // An abbreviation (`corp`) resolves to Corpags too: the stored name decides, before any release or connect.
+  if (corpOff() && isCorpServer(name)) return CORP_OFF_NOTE;
+  if (action === 'describe') {
+    const text = typeof input.description === 'string' ? input.description.trim().replace(/\s+/g, ' ') : '';
+    if (!text) return 'Give `description`: one line on what the server is for.';
+    catalog[name] = { ...entry, description: text.slice(0, MCP_NOTE_MAX) };
+    await saveMcpCatalog($);
+    return `Kept for ${name}: ${catalog[name]!.description}`;
+  }
+  if (action !== 'connect') return `Unknown action "${action}": list, connect or describe.`;
+  if (!S.mcp.held.has(name) && !S.mcp.connected.has(name)) {
+    return `${name} was not held back in this chat: it is connected already (its tools are behind ToolSearch), or it is not configured on this machine any more.`;
+  }
+  if (entry.host && S.mcp.connected.has(name) && !S.mcp.hostHeld.has(name)) {
+    return `${name} is connected already in this chat: search ToolSearch for "${name}".`;
+  }
+  if (S.mcp.hostHeld.has(name)) {
+    // A host server: its tools come back into the pool at the engine's next ask of `tool.list`.
+    S.mcp.connected.add(name);
+    S.mcp.hostHeld.delete(name);
+    catalog[name] = { ...entry, used: Date.now() };
+    await saveMcpCatalog($);
+    $.ui.invalidate('tool.list');
+    void ledger($, { kind: 'mcp', text: `connected ${name} on demand (host server)`, mcp: { held: [...S.mcp.held], passed: [...S.mcp.passed], connected: name } });
+    const kept = S.mcp.instructions.get(name);
+    const describe = noteOf(name, entry, notes) ? '' : ' Once you have used it, call action "describe" with one line on what it is for.';
+    return (
+      `Connected ${name}. Its tools join the session at the next request: search ToolSearch for "${name}". If they are not found yet, they arrive at the next turn: tell the owner it is connected and go on there.${describe}${recipeHint(name, await mcpRecipeIndex($))}` +
+      (kept ? `\n\nThe server's own instructions (held back until now):\n${kept}` : '')
+    );
+  }
+  const result = await $.mcp.connect(name);
+  if (!result.isConnected) {
+    const sign = result.reason === 'auth' ? ' It needs the owner to sign in to it; tell him.' : '';
+    return `Not connected: ${result.message} (${result.reason}).${sign}`;
+  }
+  S.mcp.connected.add(name);
+  catalog[name] = { ...entry, used: Date.now() };
+  await saveMcpCatalog($);
+  void ledger($, { kind: 'mcp', text: `connected ${name} on demand`, mcp: { held: [...S.mcp.held], passed: [...S.mcp.passed], connected: name } });
+  const describe = noteOf(name, entry, notes) ? '' : ' Once you have used it, call action "describe" with one line on what it is for.';
+  return `Connected ${result.server}. Its tools come through ToolSearch from your next step: search for the server's name (for example "${name}").${describe}${recipeHint(name, await mcpRecipeIndex($))}`;
+}
+
+/**
+ * The host servers held on demand leave the session's tool pool (they raise no `mcp.connect`): the
+ * pool without their tools, or the same array when nothing is held. Never throws.
+ */
+async function holdHostTools($: EngineInterface, tools: ToolInfo[]): Promise<ToolInfo[]> {
+  try {
+    const cfg = await mcpConfig($);
+    if (!cfg.mcpOnDemand) return tools;
+    const byServer = new Map<string, string[]>();
+    for (const t of tools) {
+      const server = t.mcp ? toolServer(t.name) : undefined;
+      if (server) byServer.set(server, [...(byServer.get(server) ?? []), t.name]);
+    }
+    for (const server of byServer.keys()) S.mcp.known.add(server);
+    const hold = new Set([...byServer.keys()].filter((s) => holdsHostServer(s, cfg, S.mcp.connected)));
+    if (hold.size === 0) return tools;
+    const catalog = await mcpCatalog($);
+    const now = Date.now();
+    for (const server of hold) {
+      catalog[server] = hostEntry(catalog[server], byServer.get(server) ?? [], now);
+      S.mcp.held.add(server);
+      S.mcp.hostHeld.add(server);
+    }
+    void saveMcpCatalog($);
+    return tools.filter((t) => !(t.mcp && hold.has(toolServer(t.name) ?? '')));
+  } catch {
+    return tools;
+  }
+}
+
+/**
+ * The corp-off state (`corpOff()`) the engine's kept answers of `tool.list` and the prompt's MCP
+ * instructions stand for. Whatever moves it (`/jevg corp`, `/jevg chat`, `/jevg on|off`, a config
+ * load or a folder's overrides, a restored chat) calls this, and the three are asked again.
+ */
+let corpApplied = false;
+function refreshCorpHold($: EngineInterface): void {
+  const now = corpOff();
+  if (now === corpApplied) return;
+  corpApplied = now;
+  try {
+    $.ui.invalidate('tool.list');
+    $.ui.invalidate('prompt.section');
+    $.ui.invalidate('prompt.attachment');
+  } catch {
+    // An engine without it: the next chat starts under the switch.
+  }
+}
+
+/** The servers held and let through at this chat's start go to the ledger, once per process. */
+async function logMcp($: EngineInterface): Promise<void> {
+  if (S.mcp.logged || (S.mcp.held.size === 0 && S.mcp.passed.size === 0)) return;
+  S.mcp.logged = true;
+  await ledger($, {
+    kind: 'mcp',
+    text: `${S.mcp.held.size} MCP servers held for on demand, ${S.mcp.passed.size} connected`,
+    mcp: { held: [...S.mcp.held], passed: [...S.mcp.passed] },
+  });
+}
+
 // --------------------------------------------------------------- register --
+
+/**
+ * The agent limit for a new Agent call (lib/agentcap.ts): the session's agents running now, by the
+ * engine's list (subagents' own agents included), and what the call meets. Never throws.
+ */
+async function agentLimit($: EngineInterface, toolUseId: string | undefined): Promise<{ running: number; verdict: CapVerdict }> {
+  let listed: readonly { id: string; status: string }[] | undefined;
+  try {
+    const got: unknown = await $.agent.list();
+    listed = Array.isArray(got) ? got : undefined;
+  } catch {
+    // No list in this build (the call missing, or throwing even before it returns a promise).
+    listed = undefined;
+  }
+  dropStale(S.agentsLive, Date.now());
+  // Read once the list is in: a call whose agent started meanwhile is counted by the list (or the
+  // agents seen), not once more as starting. Calls of one message count the ones before them.
+  const counted = new Set<string>(listed ? listed.map((a) => a.id) : S.agentsLive.keys());
+  const starting = startingCalls(S.agentCalls, toolUseId, counted);
+  const running = runningAgents({ listed, starting, seen: S.agentsLive.size });
+  return { running, verdict: agentCap(running, S.cfg.agents) };
+}
+
+/**
+ * An agent started (or none did): its call knows its agent (none: the call is no longer under way),
+ * and an agent whose end the mod sees counts as running until then for the count without a list.
+ */
+/**
+ * Fable on call, after a main tool result: the note that sends the model to the advisor, or
+ * undefined. A build or test command (or a My Simple Shell run) that failed three times with a
+ * change to the files between: once per streak. A turn Jev read as risky or hard: once, on its
+ * first tool result, unless the advisor was already asked or the task was told a few turns ago.
+ */
+async function advisorNudge($: EngineInterface, tool: string, input: Record<string, unknown>, result: { isError?: boolean; result?: unknown }): Promise<string | undefined> {
+  const now = Date.now();
+  const command = tool === 'Bash' && typeof input.command === 'string' ? input.command : undefined;
+  if (isEditCall(tool, command)) noteEdit(S.checks);
+  const run = command ?? (tool.endsWith('__start_run') && typeof input.command === 'string' ? input.command : undefined);
+  const sig = run !== undefined ? checkSignature(run) : undefined;
+  if (sig !== undefined) {
+    const failed = tool === 'Bash' ? result.isError === true : runFailed(result.result);
+    if (failed === false) S.checks.delete(sig);
+    else if (failed === true) {
+      const c = noteCheckFailure(S.checks, sig, now);
+      if (shouldNudgeFailure(c, S.advisedAt)) {
+        c.nudged = true;
+        await ledger($, { kind: 'fable-nudge', scope: 'main', text: `failure: ${sig} (${c.fails} fails)` });
+        return failureNudge(sig, c.fails);
+      }
+    }
+  }
+  const turn = S.turn;
+  if (!turn || turn.nudgeChecked || turn.advised) return undefined;
+  turn.nudgeChecked = true;
+  const signals = (await turn.decision)?.signals;
+  const text = turnNudge(signals);
+  if (!text) return undefined;
+  // A follow-up of a task told shortly before: once is enough.
+  if ((signals?.continuation ?? 0) >= 0.5 && S.mainTurns - S.nudgedTurn <= NUDGE_QUIET_TURNS) return undefined;
+  S.nudgedTurn = S.mainTurns;
+  await ledger($, { kind: 'fable-nudge', scope: 'main', text: clip(turn.text, 160), risky: signals?.risky, pStrong: signals?.pStrong });
+  return text;
+}
+
+/** Tool calls per subagent for the split note (the mod may not have routed every subagent). */
+const splitTracks = new Map<string, SplitTrack>();
+/** The main turn's own edits and Agent calls for the solo note; new at every main turn (with or without Jev). */
+let soloTurn: SoloTrack = {};
+/** The main turn's own code edits and contractor delegations for the pipeline note; new at every main turn. */
+let pipeTurn: PipeTrack = {};
+/** Until when each contractor is out of limit, read from Corpags results (for the whole process). */
+const pipeLimits: LimitTrack = {};
+/** Vibe runs by id, for the model of the rounds that follow them. */
+const vibeChains: VibeChains = new Map();
+
+/** The route while a contractor is out, for the edit note; nothing while all have limit left. */
+function routeLine(now: number): string | undefined {
+  const a = available(pipeLimits, now);
+  if (a.codex && a.vibe && a.grok) return undefined;
+  const r = route(pipeLimits, now, S.cfg.contractors.ladder);
+  return `Contractors out of limit now: ${(['vibe', 'grok', 'codex'] as const).filter((p) => !a[p]).join(', ')}. Tests by ${r.tests}; code by ${r.code}; review by ${r.review}.`;
+}
+
+/** A Corpags result (its own tools, or a corpags recipe run through mcp-recipes). */
+function isCorpagsResult(tool: string, input: Record<string, unknown>): boolean {
+  return tool.startsWith('mcp__corpags__') || (tool.endsWith('__run') && tool.includes('recipes') && typeof input.recipe === 'string' && input.recipe.startsWith('corpags/'));
+}
+
+/**
+ * Contractor pipeline, after a main tool result: the note once the chat has edited code itself
+ * `contractors.noteAtEdits` times in a turn without handing anything to a contractor.
+ */
+async function pipelineCallNote($: EngineInterface, tool: string, input: Record<string, unknown>): Promise<string | undefined> {
+  if (input.agentId !== undefined) return undefined;
+  const command = tool === 'Bash' && typeof input.command === 'string' ? input.command : undefined;
+  // The tool's own arguments come spread on the event (`file_path`, `command`), as in the notes above.
+  const filePath = typeof input.file_path === 'string' ? input.file_path : typeof input.notebook_path === 'string' ? input.notebook_path : undefined;
+  const call = { tool, edit: isEditCall(tool, command), ...(filePath !== undefined ? { filePath } : {}) };
+  if (!notePipelineCall(pipeTurn, call, S.cfg.contractors.noteAtEdits)) return undefined;
+  const what = S.turn ? `: ${clip(S.turn.text, 120)}` : '';
+  await ledger($, { kind: 'parallel-note', scope: 'main', text: `pipeline: ${pipeTurn.codeEdits} code edits, no contractor${what}` });
+  const mode = executors();
+  return `${pipelineNote(pipeTurn.codeEdits ?? 0, standsIn(mode) ? undefined : routeLine(Date.now()), S.cfg.contractors.ladder)}${executorsGuide(mode)}`;
+}
+
+/**
+ * The blocks the mod added to a prompt (`after.context` past `before.context`): their sizes go to the
+ * ledger (`inject`), and above `inject.maxChars` the lowest-priority ones are cut (lib/injectcap.ts).
+ */
+async function capInjected<T extends { context?: readonly string[] }>($: EngineInterface, before: T, after: T): Promise<T> {
+  const start = before.context?.length ?? 0;
+  const added = (after.context ?? []).slice(start);
+  if (added.length === 0) return after;
+  const capped = capBlocks(added, S.cfg.inject.maxChars);
+  await ledger($, {
+    kind: 'inject',
+    scope: 'main',
+    text: `${capped.total} chars: ${Object.entries(capped.sizes).map(([k, n]) => `${k} ${n}`).join(', ')}${capped.cut > 0 ? `; cut ${capped.cut}` : ''}`,
+  });
+  return capped.cut > 0 ? { ...after, context: [...(after.context ?? []).slice(0, start), ...capped.blocks] } : after;
+}
+
+/** One loop guard per loop: the main chat (`main`) and each subagent by id. */
+const loopStates = new Map<string, LoopState>();
+
+/** Claim check: per loop (`main` or a subagent's id), when it last edited and last ran a check. */
+const claimTracks = new Map<string, ClaimTrack>();
+/** Hard budget: subagents already refused once (the ledger says it once). */
+const hardStopped = new Set<string>();
+/** Model ladder: failing cases per coder for the module in hand, and the coder now on it. */
+const ladderCases: CaseTrack = new Map();
+const ladderNow: { coder?: string; noted?: string } = {};
+/** Failing check runs per coder on the module in hand. */
+const ladderFails = new Map<string, number>();
+
+function hardStopNote(calls: number): string {
+  return `Hard budget reached: ${calls} tool calls in this subagent. Make no more tool calls. Answer now with what is done (with its evidence), what is left, and the exact next step, so the lead can hand the rest on.`;
+}
+
+/** Claim check, after a tool result: what the call tells about edits and check runs of its loop. */
+function noteClaimCall(tool: string, input: Record<string, unknown>, output: string): void {
+  if (!S.cfg.claimCheck.enabled) return;
+  const id = typeof input.agentId === 'string' ? input.agentId : 'main';
+  let track = claimTracks.get(id);
+  if (!track) {
+    track = newClaimTrack();
+    claimTracks.set(id, track);
+    if (claimTracks.size > 200) claimTracks.delete(claimTracks.keys().next().value as string);
+  }
+  noteToolCall(track, tool, input, output);
+}
+
+/**
+ * Model ladder, after a main-chat tool result: who codes now (the last contractor or subagent handed
+ * code), and on a failing check run the cases it failed; once two coders failed the same cases, the
+ * note to have the test author recheck them.
+ */
+async function ladderCallNote($: EngineInterface, tool: string, input: Record<string, unknown>, output: string): Promise<string | undefined> {
+  if (!S.cfg.contractors.ladder || input.agentId !== undefined) return undefined;
+  if (tool === 'mcp__corpags__delegate' && input.mode === 'write' && typeof input.contractor === 'string') {
+    ladderNow.coder = `${input.contractor}${typeof input.model === 'string' ? `:${input.model}` : ''}`;
+    return undefined;
+  }
+  const stand = (tool === 'Agent' || tool === 'Task') && typeof input.prompt === 'string' ? coderOf(input.prompt) : undefined;
+  if (stand !== undefined) {
+    ladderNow.coder = stand;
+    return undefined;
+  }
+  if ((tool === 'Agent' || tool === 'Task') && typeof input.model === 'string') {
+    ladderNow.coder = `claude:${input.model}`;
+    return undefined;
+  }
+  const command = tool === 'Bash' && typeof input.command === 'string' ? input.command : tool.endsWith('__start_run') && typeof input.command === 'string' ? input.command : undefined;
+  if (!command || !isCheckCommand(command) || ladderNow.coder === undefined) return undefined;
+  const ok = checkOutcome(tool, output);
+  if (ok === true) {
+    ladderCases.clear();
+    ladderFails.clear();
+    ladderNow.noted = undefined;
+    return undefined;
+  }
+  const failed = parseFailures(output);
+  if (failed.length === 0) return undefined;
+  noteFailures(ladderCases, 'current', ladderNow.coder, failed);
+  const fails = (ladderFails.get(ladderNow.coder) ?? 0) + 1;
+  ladderFails.set(ladderNow.coder, fails);
+  const suspect = suspectCases(ladderCases, 'current', S.cfg.contractors.recheckAfterCoders);
+  const key = suspect.join('\n');
+  if (suspect.length === 0 || ladderNow.noted === key) {
+    const climb = escalationNote(available(standsIn(executors()) ? {} : pipeLimits, Date.now()), ladderNow.coder, fails);
+    if (climb) await ledger($, { kind: 'parallel-note', scope: 'main', text: `ladder: ${ladderNow.coder} failed round ${fails}` });
+    return climb;
+  }
+  ladderNow.noted = key;
+  await ledger($, { kind: 'parallel-note', scope: 'main', text: `ladder: ${suspect.length} case(s) failed by ${S.cfg.contractors.recheckAfterCoders}+ coders` });
+  return recheckNote('the module in hand', suspect);
+}
+
+/**
+ * Loop guard, after a tool result: feeds the call to lib/loopguard.ts and, on a verdict, logs it,
+ * raises that loop's effort one level (`loops.escalate`, through the same error counter failed calls
+ * use) and returns the note for the result. In shadow mode the verdict is only logged.
+ */
+async function loopNote($: EngineInterface, tool: string, input: Record<string, unknown>, isError: boolean, output: string): Promise<string | undefined> {
+  const agentId = typeof input.agentId === 'string' ? input.agentId : undefined;
+  const id = agentId ?? 'main';
+  const l = S.cfg.loops;
+  const settings = { repeatAt: l.repeatAt, testsAt: l.testsAt, window: l.window, cycleAt: l.cycleAt, cooldown: l.cooldown };
+  const { state, verdict } = noteCall(loopStates.get(id) ?? newLoopState(), { tool, input, isError, output }, settings);
+  loopStates.delete(id);
+  loopStates.set(id, state);
+  if (loopStates.size > 200) loopStates.delete(loopStates.keys().next().value as string);
+  if (!verdict) return undefined;
+  const counter = agentId !== undefined ? S.subs.get(agentId) : S.turn;
+  const raise = l.escalate && !shadow() && counter !== undefined && S.cfg.router.escalateAfterErrors > 0;
+  if (raise) counter.errors = Math.max(counter.errors, S.cfg.router.escalateAfterErrors * (Math.floor(counter.errors / S.cfg.router.escalateAfterErrors) + 1));
+  await ledger($, {
+    kind: 'loop',
+    scope: agentId ? 'subagent' : 'main',
+    agentId,
+    text: `${verdict.kind} ×${verdict.count}: ${clip(verdict.key, 160)}${raise ? ' (effort up)' : ''}`,
+    applied: !shadow(),
+  });
+  return verdict.note;
+}
+
+/**
+ * Parallel work, after a tool result: a subagent past `agents.splitAt` tool calls is told to stop at
+ * a clean point and hand the rest back as parallel parts (again at three times as many); the main
+ * chat, after `agents.soloEditsAt` file edits of its own in a turn with no Agent call, is told once
+ * to split what is left.
+ */
+async function parallelNote($: EngineInterface, tool: string, input: Record<string, unknown>): Promise<string | undefined> {
+  const a = S.cfg.agents;
+  const agentId = typeof input.agentId === 'string' ? input.agentId : undefined;
+  if (agentId !== undefined) {
+    let track = splitTracks.get(agentId);
+    if (!track) {
+      track = {};
+      splitTracks.set(agentId, track);
+      if (splitTracks.size > 200) splitTracks.delete(splitTracks.keys().next().value as string);
+    }
+    if (!noteSubCall(track, a.splitAt)) return undefined;
+    await ledger($, { kind: 'parallel-note', scope: 'subagent', agentId, text: `split: ${track.calls} tool calls` });
+    return splitNote(track.calls ?? 0);
+  }
+  const command = tool === 'Bash' && typeof input.command === 'string' ? input.command : undefined;
+  const kind = tool === 'Agent' || tool === 'Task' ? 'spawn' : isEditCall(tool, command) ? 'edit' : 'other';
+  if (!noteMainCall(soloTurn, kind, a.soloEditsAt)) return undefined;
+  const what = S.turn ? `: ${clip(S.turn.text, 120)}` : '';
+  await ledger($, { kind: 'parallel-note', scope: 'main', text: `solo: ${soloTurn.ownEdits} edits, no subagent${what}` });
+  return soloNote(soloTurn.ownEdits ?? 0);
+}
+
+type CoreSpawn = { tool_use_id: string; prompt: string; description: string; subagentType: string; model?: string; parentModel: string };
+
+/**
+ * A spawn of the mod's own agent. The advisor runs on Fable while it is on call (on the strong model
+ * if the model calls it after the setting went off); the scout on the light model, moved up like
+ * any light subagent when its task grows, or on the model the call names.
+ */
+async function spawnCore<E extends CoreSpawn, R extends { agentId?: string; model?: string; deny?: string }>(
+  $: EngineInterface,
+  e: E,
+  core: CoreAgent,
+  next: (input: E) => Promise<R>,
+  withNotes: () => Promise<{ notes: string; memory?: NonNullable<LedgerEntry['memory']> }>,
+): Promise<R> {
+  const cfg = S.cfg;
+  const onCall = advisorOn(cfg);
+  const named = core === SCOUT && cfg.router.respectExplicitModel && e.model !== undefined ? e.model : undefined;
+  const light = core === SCOUT && named === undefined;
+  const model = core === ADVISOR ? (onCall ? cfg.fable.model : cfg.models.strong) : (named ?? cfg.models.light);
+  const effort = core === ADVISOR ? ADVISOR_EFFORT : SCOUT_EFFORT;
+  const sub: SubState = {
+    tier: core === ADVISOR ? 'strong' : 'standard',
+    ...(light ? { light: true } : { model }),
+    effort,
+    agent: core,
+    errors: 0,
+    steps: 0,
+    baseModel: e.model ?? e.parentModel,
+    task: clip(e.prompt, 1500, 300),
+  };
+  const { notes, memory } = await withNotes();
+  const prompt = cfg.agents.waitHint ? withWaitNote(e.prompt) : e.prompt;
+  const pending: PendingSpawn = { promptKey: promptKey(prompt), sub, at: Date.now() };
+  S.pending.push(pending);
+  let result: R;
+  try {
+    result = await next({ ...e, prompt: `${prompt}${notes}`, model });
+  } finally {
+    S.pending = S.pending.filter((p) => p !== pending);
+  }
+  if (result.agentId && !S.subs.has(result.agentId)) S.subs.set(result.agentId, sub);
+  if (S.subs.size > 200) S.subs.delete(S.subs.keys().next().value as string);
+  if (core === ADVISOR && !result.deny) {
+    S.advisedAt = Date.now();
+    if (S.turn) S.turn.advised = true;
+  }
+  await ledger($, {
+    kind: 'subagent',
+    scope: 'subagent',
+    agentId: result.agentId,
+    subagentType: e.subagentType,
+    agent: core,
+    text: clip(e.description, 160),
+    model,
+    effort,
+    reasons: [
+      core === ADVISOR
+        ? onCall
+          ? 'Fable on call: the advisor'
+          : 'the advisor while Fable on call is off: the strong model'
+        : named !== undefined
+          ? `scout: model kept, named in the request (${named})`
+          : 'scout: the light model',
+      ...(result.deny ? [`denied: ${result.deny}`] : []),
+    ],
+    ...(light ? { light: true, lightApplied: true } : {}),
+    ...(memory ? { memory } : {}),
+    applied: true,
+    baseModel: e.model ?? e.parentModel,
+  });
+  return result;
+}
+
+/** A spawn that plays a Corpags contractor (lib/executors.ts): its model and effort are the owner's choice. */
+async function spawnStandIn<E extends CoreSpawn, R extends { agentId?: string; model?: string; deny?: string }>(
+  $: EngineInterface,
+  e: E,
+  stand: StandIn,
+  next: (input: E) => Promise<R>,
+  withNotes: () => Promise<{ notes: string; memory?: NonNullable<LedgerEntry['memory']> }>,
+): Promise<R> {
+  const sub: SubState = {
+    tier: stand.model === S.cfg.models.light || stand.model === S.cfg.models.standard ? 'standard' : 'strong',
+    model: stand.model,
+    effort: stand.effort,
+    errors: 0,
+    steps: 0,
+    baseModel: e.model ?? e.parentModel,
+    task: clip(e.prompt, 1500, 300),
+  };
+  const { notes, memory } = await withNotes();
+  const prompt = S.cfg.agents.waitHint ? withWaitNote(e.prompt) : e.prompt;
+  const pending: PendingSpawn = { promptKey: promptKey(prompt), sub, at: Date.now() };
+  S.pending.push(pending);
+  let result: R;
+  try {
+    result = await next({ ...e, prompt: `${prompt}${notes}`, model: stand.model });
+  } finally {
+    S.pending = S.pending.filter((p) => p !== pending);
+  }
+  if (result.agentId && !S.subs.has(result.agentId)) S.subs.set(result.agentId, sub);
+  if (S.subs.size > 200) S.subs.delete(S.subs.keys().next().value as string);
+  await ledger($, {
+    kind: 'subagent',
+    scope: 'subagent',
+    agentId: result.agentId,
+    subagentType: e.subagentType,
+    text: clip(e.description, 160),
+    model: stand.model,
+    effort: stand.effort,
+    reasons: [`stands in for ${stand.contractor}${stand.for ? ` (${stand.for})` : ''}: contractors ${executors()}`, ...(result.deny ? [`denied: ${result.deny}`] : [])],
+    ...(memory ? { memory } : {}),
+    applied: true,
+    baseModel: e.model ?? e.parentModel,
+  });
+  return result;
+}
+
+function agentStarted(toolUseId: string, spawn: { isTeammate?: boolean; workflow?: unknown }, started: { agentId?: string; teammateId?: string }): void {
+  if (toolUseId && S.agentCalls.has(toolUseId)) {
+    if (started.agentId) S.agentCalls.set(toolUseId, started.agentId);
+    else S.agentCalls.delete(toolUseId);
+  }
+  if (!started.agentId || !observable(spawn, started)) return;
+  S.agentsLive.set(started.agentId, Date.now());
+  if (S.agentsLive.size > 500) S.agentsLive.delete(S.agentsLive.keys().next().value as string);
+}
 
 export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
     const result = await next(e);
+    // The agents counted without the engine's list belong to the session that ended.
+    S.agentsLive.clear();
     S.initializing = bindSession($, true);
     await S.initializing;
     return result;
@@ -3208,9 +4282,11 @@ export const register: Register = (on) => {
       await loadConfig($, true);
       S.cfg = { ...S.cfg, enabled: arg === 'on' };
       await saveConfig($);
+      refreshCorpHold($);
       return { text: `jev-governor ${arg === 'on' ? 'enabled' : 'disabled'}.` };
     }
     if (sub === 'chat' || sub === 'idle') return { text: await chatCommand($, sub, raw.slice(sub.length).trim().toLowerCase()) };
+    if (sub === 'corp') return { text: await corpCommand($, raw.slice(sub.length).trim()) };
     if (sub === 'memory') return { text: await memoryCommand($, raw.slice(sub.length).trim().toLowerCase()) };
     if (sub === 'agents') return { text: await agentsCommand($, raw.slice(sub.length).trim().toLowerCase()) };
     if (arg === 'ui') return { text: await startUi($) };
@@ -3220,6 +4296,7 @@ export const register: Register = (on) => {
       S.registrySig = '';
       await loadRegistry($);
       await registerAll($);
+      await registerCore($);
       await applyAutoWindow($, true);
       return { text: `Reloaded. ${S.agents.size} agents, ${S.skills.size} skills, key ${S.key ? 'found' : 'missing'}.` };
     }
@@ -3228,9 +4305,14 @@ export const register: Register = (on) => {
 
   on('turn.start', async ($, e, next) => {
     await ensureInit($);
+    // Since 2.1.299 the event also fires for subagents and teammates (`e.agentId`). Theirs is not
+    // the chat's turn: it must not replace `S.turn`, count as a main turn or stop the idle timer.
+    if ((e as { agentId?: string }).agentId !== undefined) return next(e);
     S.idleTimer?.cancel();
     S.idleTimer = undefined;
     S.mainTurns++;
+    soloTurn = {};
+    pipeTurn = {};
     const brief = S.handoff !== undefined && S.handoff.turnId === undefined && e.text.includes(BRIEF_MARKER);
     if (brief) S.handoff!.turnId = e.turnId;
     await loadConfig($, false);
@@ -3260,17 +4342,23 @@ export const register: Register = (on) => {
     };
     if (e.agentId === undefined) S.lastMainStepAt = Date.now();
     if (!S.toolDeferLogged) void logDeferredTools($);
-    // Fable mode: every step of this chat and of its subagents (forks too) runs on the one model,
-    // also where nothing was decided for it: no Jev key, Jev down, the handoff brief, a subagent
-    // that was not routed. `fable` is the setting, `fixed` the model where it is carried out.
+    if (!S.mcp.logged) void logMcp($);
+    // Fable mode: every step of this chat and of its forks (the handoff brief, the engine's own
+    // forks too) runs on the one model, also where nothing was decided for it: no Jev key, Jev
+    // down, a step of an agent the mod never saw spawned. An ordinary subagent ("helper") runs on
+    // it only with `fable.helpers: 'fable'`; routed helpers keep their model, the effort capped.
+    // `fable` is the setting, `fixed` the model where it is carried out.
     const fable = fixedModel(S.cfg);
     const fixed = active() && !shadow() ? fable : undefined;
-    const pin = (x: typeof e): typeof e => {
+    const fixedHelper = active() && !shadow() ? fixedModel(S.cfg, true) : undefined;
+    const pin = (x: typeof e, helper = false): typeof e => {
       if (fixed === undefined) return x;
+      const to = helper ? fixedHelper : fixed;
       if (x.agentId === undefined) S.route.lastModel = fixed;
       // The mode's maximum holds for an effort nobody routed too (the session's own, the brief's).
       const effort = capEffort(x.effort, S.cfg);
-      return x.model === fixed && effort === x.effort ? x : { ...x, model: fixed, ...(effort !== x.effort ? { effort } : {}) };
+      if ((to === undefined || x.model === to) && effort === x.effort) return x;
+      return { ...x, ...(to !== undefined ? { model: to } : {}), ...(effort !== x.effort ? { effort } : {}) };
     };
     // The handoff brief: same model (its cache is what makes it cheap), no deep reasoning needed.
     if (e.agentId === undefined && S.handoff?.turnId === e.turnId) {
@@ -3282,19 +4370,20 @@ export const register: Register = (on) => {
     if (e.agentId !== undefined) {
       if (shadow()) return yield* counted(e);
       const sub = S.subs.get(e.agentId) ?? (await claimPending($, e.agentId));
-      if (!sub || !S.cfg.router.subagents) return yield* counted(pin(e));
+      // A helper: an ordinary subagent seen spawned (routed, or plain). Anything else is a fork.
+      if (!sub || !S.cfg.router.subagents) return yield* counted(pin(e, sub !== undefined || S.helpers.has(e.agentId)));
       sub.steps++;
       if (sub.baseEffort === undefined && typeof e.effort === 'string') sub.baseEffort = e.effort;
       const steps = S.cfg.router.escalateAfterErrors > 0 ? Math.floor(sub.errors / S.cfg.router.escalateAfterErrors) : 0;
       // Also a subagent that started before the mode was switched on.
-      if (fixed !== undefined) {
+      if (fixedHelper !== undefined) {
         sub.light = false;
-        sub.model = fixed;
+        sub.model = fixedHelper;
       }
       if (sub.light) {
         // Haiku 5.5 takes the chosen effort (Haiku 4.5 took none). It reasons less: a task that grows
         // past searching or failing tools move it to the standard model (one cache rewrite, once).
-        if (sub.steps <= S.cfg.router.lightMaxSteps && steps === 0) return yield* counted(takesEffort(e.model ?? S.cfg.models.light) ? { ...e, effort: sub.effort } : e);
+        if (sub.steps <= S.cfg.router.lightMaxSteps && steps === 0) return yield* counted(takesEffort(e.model ?? S.cfg.models.light) ? { ...e, effort: capEffort(sub.effort, S.cfg) } : e);
         sub.light = false;
         sub.tier = 'standard';
         sub.model = S.cfg.models.standard;
@@ -3352,6 +4441,7 @@ export const register: Register = (on) => {
       else if (S.route.turnsOnModel !== undefined) S.route.turnsOnModel++;
       // A /model switch rewrites the cache too, whoever made it.
       turn.rewroteCache = (switched && (applied || outcome.manual === true)) || wasFree || outcome.cacheCold === true;
+      if (decision.ladderHint && applied) turn.ladderPending = true;
       // What the mod's own switch cost: a warm cache rewritten on the other model (savings count it).
       const rewrite = switched && applied && !outcome.manual && !wasFree && !outcome.cacheCold ? outcome.contextTokens : undefined;
       const shown = statusText(model, effort ?? capEffort(typeof e.effort === 'string' ? e.effort : undefined, S.cfg), outcome.pressureText);
@@ -3398,12 +4488,17 @@ export const register: Register = (on) => {
     const first = await next(e);
     await ensureInit($);
     // The brief template goes into the Agent tool's description: the parent reads it before every spawn.
+    // Then which agent: the scout for lookups, the Fable advisor while it is on call, no model by habit.
+    // Added once: both carry `(jev-governor)`; a listed `jev-governor:scout` type is no reason to skip.
+    const guide =
+      (S.cfg.agents.delegationGuide ? DELEGATION_GUIDE : '') + agentGuide(advisorOn(S.cfg), scoutOn(S.cfg)) + (pipelineOn(S.cfg) ? pipelineGuide(S.cfg.contractors.ladder) : '') + ((S.cfg.corp.enabled || pipelineOn(S.cfg)) && !corpOff() ? executorsGuide(executors()) : '');
     const result =
-      e.tool === 'Agent' && active() && !shadow() && S.cfg.agents.delegationGuide && !first.description.includes('jev-governor')
-        ? { ...first, description: `${first.description}${DELEGATION_GUIDE}` }
+      e.tool === 'Agent' && active() && !shadow() && !first.description.includes('(jev-governor)')
+        ? { ...first, description: `${first.description}${guide}` }
         : first;
     if (!S.cfg.enabled || !S.cfg.tools.deferIdle) return result;
     if ((result.isDeferred ?? e.isDeferred) === true) return result;
+    if (e.tool.endsWith(`__${MCP_TOOL}`)) return result;
     let placed = S.toolDefer.get(e.tool);
     if (!placed) {
       const chars = result.description.length;
@@ -3413,40 +4508,159 @@ export const register: Register = (on) => {
     return placed.defer ? { ...result, isDeferred: true } : result;
   });
 
+  // MCP servers on demand: the engine's own connects at a chat's start are held back for every
+  // configured server that is not pinned; the model brings one in through `mcp_servers`.
+  on('mcp.connect', async ($, e, next) => {
+    if (next.origin.plugin !== 'engine') return next(e);
+    const server = e.server;
+    let hold = false;
+    try {
+      const cfg = await mcpConfig($);
+      const provider = e.provider.plugin;
+      hold = shouldHold(server, provider, cfg) && !S.mcp.connected.has(server);
+      if (provider.startsWith('mcp:')) {
+        const catalog = await mcpCatalog($);
+        catalog[server] = { ...catalog[server], seen: Date.now() };
+        void saveMcpCatalog($);
+      }
+    } catch {
+      hold = false;
+    }
+    if (!hold) {
+      S.mcp.passed.add(server);
+      return next(e);
+    }
+    S.mcp.held.add(server);
+    return { value: { isConnected: false, reason: 'disabled', message: `jev-governor holds it until the model connects it (${MCP_TOOL})` } };
+  });
+
+  // MCP servers on demand, for the servers the host runs itself (no `mcp.connect` is raised for
+  // them): their tools leave the session's pool until the model connects one.
+  on('tool.list', async ($, e, next) => {
+    const listed = await next(e);
+    const pool = listed.value;
+    if (!Array.isArray(pool)) return listed;
+    const tools = await holdHostTools($, pool);
+    // Every server seen is known, so that a cut of Corpags's instructions ends at the next one's heading;
+    // Corpags's tools are out of the pool in a corp-off chat (the model's and its subagents' alike).
+    for (const server of serversIn(tools)) S.mcp.known.add(server);
+    const shown = corpOff() ? withoutCorpTools(tools) : tools;
+    return shown === pool ? listed : { value: [...shown] };
+  });
+
+  // The instructions of a held host server leave the prompt too; `connect` hands them over. Corpags's
+  // leave it in a corp-off chat, and the change is sent at the next turn.
+  const stripHeld = (text: string | null) => {
+    // Section boundaries: every server the engine showed, a tool-less one by its connect raise.
+    const known = new Set([...S.mcp.known, ...S.mcp.passed, ...S.mcp.held, ...S.mcp.connected]);
+    const cut = cutInstructions(text, { known, hostHeld: S.mcp.hostHeld, corpOff: corpOff() });
+    if (cut) for (const [server, body] of Object.entries(cut.held)) S.mcp.instructions.set(server, body);
+    return cut;
+  };
+  // Only the engine's own MCP instructions: a mentioned file or another section that quotes them is left alone.
+  on('prompt.section', { name: MCP_INSTRUCTIONS_SECTION }, async ($, e, next) => {
+    const result = await next(e);
+    const cut = stripHeld(result.text);
+    return cut ? { ...result, text: cut.text, ...(cut.corp ? { breakPromptCache: true } : {}) } : result;
+  });
+  on('prompt.attachment', { type: MCP_INSTRUCTIONS_DELTA }, async ($, e, next) => {
+    const result = await next(e);
+    const cut = stripHeld(result.text);
+    return cut ? { ...result, text: cut.text, ...(cut.corp ? { breakPromptCache: true } : {}) } : result;
+  });
+
   on('tool.call', async ($, e, next) => {
     await ensureInit($);
     const tool: string = e.tool;
-    if (S.cfg.tools.deferIdle) void noteToolUse($, tool);
-    if ((tool === 'Read' || tool === 'Grep' || tool === 'Bash') && S.data) {
-      // Grep may be a Bash `grep`/`rg` in builds without a Grep tool.
-      const input = e as unknown as { file_path?: unknown; path?: unknown; pattern?: unknown; command?: unknown };
-      const target = tool === 'Bash' ? input.command : (input.file_path ?? input.path);
-      if (typeof target === 'string' && (target.includes(`${S.data}/outputs/`) || target.includes('/tool-results/'))) {
-        await ledger($, {
-          kind: 'output-read',
-          scope: e.agentId ? 'subagent' : 'main',
-          agentId: e.agentId,
-          archive: archiveOf(target, S.data),
-          text: `${tool} ${clip(target, 160)}${typeof input.pattern === 'string' ? ` /${clip(input.pattern, 60)}/` : ''}`,
-        });
+    // The mod's own tool for the MCP servers held on demand, answered here (no permission prompt).
+    if (tool.endsWith(`__${MCP_TOOL}`) && tool.startsWith('mcp__jev')) {
+      try {
+        return { result: await mcpToolCall($, e as unknown as Record<string, unknown>) };
+      } catch (err) {
+        return { deny: `mcp_servers failed: ${errorText(err)}` };
       }
     }
-    if (isMemoryTool(tool, S.cfg.memory.server) && memoryOn()) {
-      const name = tool.slice(tool.lastIndexOf('__') + 2);
-      await ledger($, {
-        kind: 'memory',
-        scope: e.agentId ? 'subagent' : 'main',
-        agentId: e.agentId,
-        text: name,
-        memory: { action: /^(save|correct|update|forget|close)/.test(name) ? 'save' : 'recall', for: 'model', ok: true },
-      });
+    if (S.cfg.tools.deferIdle) void noteToolUse($, tool);
+    // The agent limit: counted over the whole session, every loop's Agent calls alike. The call is
+    // reserved until it ends, whichever way it ends; in shadow mode the verdict is only logged.
+    const limited = AGENT_TOOLS.has(tool) && active();
+    const reserved = limited && e.tool_use_id ? e.tool_use_id : undefined;
+    if (reserved) S.agentCalls.set(reserved, undefined);
+    let capped: { running: number; verdict: CapVerdict } | undefined;
+    let vibe: ReturnType<typeof vibeModel> | undefined;
+    let enforced = false;
+    let result: Awaited<ReturnType<typeof next>>;
+    try {
+      capped = limited ? await agentLimit($, e.tool_use_id) : undefined;
+      if (capped && capped.verdict.action !== 'allow') {
+        const deny = capped.verdict.action === 'deny';
+        enforced = !shadow();
+        await ledger($, {
+          kind: 'agent-limit',
+          scope: e.agentId ? 'subagent' : 'main',
+          agentId: e.agentId,
+          count: capped.running,
+          text: `${deny ? 'refused' : 'note'}: ${capped.running} running (warnAt ${S.cfg.agents.warnAt}, max ${S.cfg.agents.max})`,
+          applied: enforced,
+        });
+        if (enforced && capped.verdict.action === 'deny') return { deny: capped.verdict.reason };
+      }
+      // Hard budget: a subagent past `agents.hardStopAt` tool calls answers now with what it has.
+      const hard = S.cfg.agents.hardStopAt;
+      if (e.agentId !== undefined && hard > 0 && active() && !shadow() && (splitTracks.get(e.agentId)?.calls ?? 0) >= hard) {
+        if (!hardStopped.has(e.agentId)) {
+          hardStopped.add(e.agentId);
+          if (hardStopped.size > 200) hardStopped.delete(hardStopped.values().next().value as string);
+          await ledger($, { kind: 'agent-limit', scope: 'subagent', agentId: e.agentId, count: hard, text: `hard stop: ${hard} tool calls`, applied: true });
+        }
+        return { deny: hardStopNote(hard) };
+      }
+      if ((tool === 'Read' || tool === 'Grep' || tool === 'Bash') && S.data) {
+        // Grep may be a Bash `grep`/`rg` in builds without a Grep tool.
+        const input = e as unknown as { file_path?: unknown; path?: unknown; pattern?: unknown; command?: unknown };
+        const target = tool === 'Bash' ? input.command : (input.file_path ?? input.path);
+        if (typeof target === 'string' && (target.includes(`${S.data}/outputs/`) || target.includes('/tool-results/'))) {
+          await ledger($, {
+            kind: 'output-read',
+            scope: e.agentId ? 'subagent' : 'main',
+            agentId: e.agentId,
+            archive: archiveOf(target, S.data),
+            text: `${tool} ${clip(target, 160)}${typeof input.pattern === 'string' ? ` /${clip(input.pattern, 60)}/` : ''}`,
+          });
+        }
+      }
+      if (isMemoryTool(tool, S.cfg.memory.server) && memoryOn()) {
+        const name = tool.slice(tool.lastIndexOf('__') + 2);
+        await ledger($, {
+          kind: 'memory',
+          scope: e.agentId ? 'subagent' : 'main',
+          agentId: e.agentId,
+          text: name,
+          memory: { action: /^(save|correct|update|forget|close)/.test(name) ? 'save' : 'recall', for: 'model', ok: true },
+        });
+      }
+      if (e.tool_use_id) {
+        const command = e.tool === 'Bash' && typeof e.command === 'string' ? e.command : undefined;
+        S.calls.set(e.tool_use_id, { tool: e.tool, command, agentId: e.agentId });
+        if (S.calls.size > 500) S.calls.delete(S.calls.keys().next().value as string);
+      }
+      // Who plays the contractors in this chat, when Corpags would not read it in the settings itself.
+      const told = active() && !shadow() ? modeToSend(tool, executors(), executorsInFile(S.cfgRaw)) : undefined;
+      const call = told ? ({ ...e, executors: told } as typeof e) : e;
+      // Contractor pipeline: Vibe's model per module (DeepSeek first, GLM after two DeepSeek rounds).
+      if (tool === 'mcp__corpags__delegate' && pipelineOn(S.cfg) && active() && !shadow() && (e as unknown as { contractor?: unknown }).contractor === 'vibe') {
+        vibe = vibeModel(vibeChains, e as unknown as { model?: unknown; previous?: unknown });
+        result = await next({ ...call, model: vibe.model } as typeof e);
+      } else result = await next(call);
+    } finally {
+      if (reserved) S.agentCalls.delete(reserved);
     }
-    if (e.tool_use_id) {
-      const command = e.tool === 'Bash' && typeof e.command === 'string' ? e.command : undefined;
-      S.calls.set(e.tool_use_id, { tool: e.tool, command, agentId: e.agentId });
-      if (S.calls.size > 500) S.calls.delete(S.calls.keys().next().value as string);
+    // The main chat consulted Corpags itself (a later task): its request is the session's current one
+    // from now on; subagents spawned before keep theirs.
+    if (e.agentId === undefined && result.deny === undefined && result.isError !== true && isConsultTool(tool)) {
+      const id = consultedRequest(result.text) ?? consultedRequest(result.result);
+      if (id) await saveRequest($, id);
     }
-    const result = await next(e);
     if (e.tool_use_id && result.deny === undefined) {
       const saved = (result.result as { persistedOutputPath?: unknown } | undefined)?.persistedOutputPath;
       const call = S.calls.get(e.tool_use_id);
@@ -3486,16 +4700,85 @@ export const register: Register = (on) => {
       const counter = e.agentId !== undefined ? S.subs.get(e.agentId) : S.turn;
       if (counter) noteToolResult(counter, result.isError === true, S.cfg.router.errorWindow);
     }
+    // Model ladder: a hard turn the router kept on its model, told once to hand the hard piece down.
+    if (result.deny === undefined && e.agentId === undefined && S.turn?.ladderPending && active() && !shadow()) {
+      S.turn.ladderPending = false;
+      await ledger($, { kind: 'parallel-note', scope: 'main', text: `ladder hint: ${clip(S.turn.text, 120)}` });
+      result = { ...result, context: [...(result.context ?? []), LADDER_HINT] };
+    }
+    // Fable on call: a note after this result when a check keeps failing or Jev read the turn as risky.
+    if (result.deny === undefined && e.agentId === undefined && active() && !shadow() && advisorOn(S.cfg)) {
+      const nudge = await advisorNudge($, tool, e as unknown as Record<string, unknown>, result);
+      if (nudge) result = { ...result, context: [...(result.context ?? []), nudge] };
+    }
+    // Parallel work: a subagent grown past `agents.splitAt`, or the main chat building alone.
+    if (result.deny === undefined && active() && !shadow()) {
+      const note = await parallelNote($, tool, e as unknown as Record<string, unknown>);
+      if (note) result = { ...result, context: [...(result.context ?? []), note] };
+    }
+    // Contractor pipeline: the main chat writing code itself while the owner wants contractors to.
+    if (result.deny === undefined && active() && !shadow() && pipelineOn(S.cfg)) {
+      const note = await pipelineCallNote($, tool, e as unknown as Record<string, unknown>);
+      if (note) result = { ...result, context: [...(result.context ?? []), note] };
+      // A Corpags result that shows a contractor out of limit (or back): the route changes, said once.
+      if (isCorpagsResult(tool, e as unknown as Record<string, unknown>)) {
+        const now = Date.now();
+        const text = textOf(result.result);
+        // With the providers off their limits change nothing.
+        const changed = standsIn(executors()) ? [] : noteLimits(pipeLimits, text, now);
+        const notes: string[] = [];
+        if (changed.length > 0) {
+          notes.push(limitNote(pipeLimits, changed, now, S.cfg.contractors.ladder));
+          await ledger($, { kind: 'parallel-note', scope: e.agentId ? 'subagent' : 'main', agentId: e.agentId, text: `limits: ${changed.map((p) => `${p} ${available(pipeLimits, now)[p] ? 'back' : 'out'}`).join(', ')}` });
+        }
+        if (vibe) {
+          noteVibeRun(vibeChains, text, e as unknown as { previous?: unknown }, vibe.model);
+          const v = vibeNote(vibe);
+          if (v) notes.push(v);
+          if (vibe.switched) await ledger($, { kind: 'parallel-note', scope: e.agentId ? 'subagent' : 'main', agentId: e.agentId, text: `vibe model: ${vibe.model} (round ${vibe.rounds})` });
+        }
+        if (notes.length > 0) result = { ...result, context: [...(result.context ?? []), ...notes] };
+      }
+    }
+    // Loop guard: the same call again and again, or a test re-run with no edit between.
+    if (result.deny === undefined && active() && S.cfg.loops.enabled) {
+      const note = await loopNote($, tool, e as unknown as Record<string, unknown>, result.isError === true, textOf(result.result));
+      if (note && !shadow()) result = { ...result, context: [...(result.context ?? []), note] };
+    }
+    // Claim check: edits and check runs of this loop; model ladder: failing cases per coder.
+    if (result.deny === undefined && active()) {
+      const input = e as unknown as Record<string, unknown>;
+      const output = textOf(result.result);
+      noteClaimCall(tool, input, output);
+      if (!shadow()) {
+        const note = await ladderCallNote($, tool, input, output);
+        if (note) result = { ...result, context: [...(result.context ?? []), note] };
+      }
+    }
+    // Above `agents.warnAt` the call goes through, and the model reads the owner's rule after its result.
+    if (enforced && capped?.verdict.action === 'warn' && result.deny === undefined) return { ...result, context: [...(result.context ?? []), capped.verdict.note] };
     return result;
   });
 
   on('agent.offer', ($, e, next) => {
+    // The advisor while Fable is on call, the scout while light subagents are allowed.
+    const core = coreAgentOf(e.agent);
+    if (core) return active() && (core === ADVISOR ? advisorOn(S.cfg) : scoutOn(S.cfg)) ? next(e) : { isOffered: false };
     if (!e.agent.startsWith(`${PLUGIN}:`) || S.cfg.agents.exposeToModel) return next(e);
     return { isOffered: false };
   });
 
-  on('agent.spawn', async ($, e, next) => {
+  on('agent.spawn', async ($, e, nextSpawn) => {
     await ensureInit($);
+    // The Corpags request the agent is spawned under: its usage counts for it even after the next consult.
+    const req = currentRequest(S.requests, S.session);
+    // Every way out of this hook starts the agent through here: the limit counts it from then on.
+    const next = async (input: typeof e): Promise<Awaited<ReturnType<typeof nextSpawn>>> => {
+      const started = await nextSpawn(input);
+      rememberAgent(S.requests, started.agentId, req);
+      agentStarted(e.tool_use_id, e, started);
+      return started;
+    };
     // The memory's notes on the task, asked while the plan is made and appended to the prompt
     // (the task stays first: a spawn is matched to its subagent by the prompt's start).
     const recalling = e.fork || ('workflow' in e && e.workflow) ? Promise.resolve(undefined) : subagentRecall($, e.prompt, e.description);
@@ -3503,16 +4786,25 @@ export const register: Register = (on) => {
       const recalled = await recalling;
       return { notes: recalled?.block && !shadow() ? `\n\n${recalled.block.text}` : '', memory: recalled ? memoryEntry(recalled, 'subagent') : undefined };
     };
-    // Fable mode: the one model also where no plan is made (no key, routing off). A fork is left
-    // alone here: it continues its parent's transcript, and its steps are set in turn.step.
-    const fixed = active() && !shadow() && !e.fork ? fixedModel(S.cfg) : undefined;
+    // Fable mode with pinned helpers: the one model also where no plan is made (no key, routing
+    // off). A fork is left alone here: it continues its parent's transcript, and its steps are set
+    // in turn.step, pinned to Fable whatever `fable.helpers` says.
+    const fixed = active() && !shadow() && !e.fork ? fixedModel(S.cfg, true) : undefined;
     // No plan: the notes still go, logged on their own.
     const plain = async (): Promise<Awaited<ReturnType<typeof next>>> => {
       const { notes, memory } = await withNotes();
       const result = await next(notes || fixed !== undefined ? { ...e, ...(notes ? { prompt: `${e.prompt}${notes}` } : {}), ...(fixed !== undefined ? { model: fixed } : {}) } : e);
+      // A helper the mod did not route: turn.step leaves its model alone with routed helpers.
+      if (!e.fork && result.agentId) rememberHelper(result.agentId);
       if (memory) await ledger($, { kind: 'memory', scope: 'subagent', agentId: result.agentId, applied: !shadow(), text: clip(e.description, 160), memory });
       return result;
     };
+    // The mod's own agents: their model is set here, without asking Jev.
+    const core = coreAgentOf(e.subagentType);
+    if (core && active() && !shadow() && !e.fork && fixed === undefined) return spawnCore($, e, core, next, withNotes);
+    // A contractor's stand-in: the model and effort its marker names, without asking Jev.
+    const stand = active() && !shadow() && !e.fork ? standInOf(e.prompt, executors(), S.cfg) : undefined;
+    if (stand) return spawnStandIn($, e, stand, next, withNotes);
     if (!active() || !jevKey() || e.fork || (!S.cfg.router.subagents && !S.cfg.agents.enabled)) return plain();
     let plan: SpawnPlan | undefined;
     try {
@@ -3538,8 +4830,8 @@ export const register: Register = (on) => {
     }
     // Agent setup, asked for by the person: the spawn is held once; the parent asks them which
     // agent, for what and on which model (the recommended one named), then spawns with `model`.
-    // Not tied to shadow mode: the person asked for it. Not in Fable mode: there is one model, nothing to choose.
-    if (S.agentSetup && S.cfg.agents.setup && fixedModel(S.cfg) === undefined && !('workflow' in e && e.workflow)) {
+    // Not tied to shadow mode: the person asked for it. Not with Fable-pinned helpers: one model, nothing to choose.
+    if (S.agentSetup && S.cfg.agents.setup && fixedModel(S.cfg, true) === undefined && !('workflow' in e && e.workflow)) {
       const key = `${S.project}|${e.description.trim().toLowerCase()}`;
       if (!S.setupAsked.has(key)) {
         S.setupAsked.add(key);
@@ -3583,6 +4875,7 @@ export const register: Register = (on) => {
         reasons: [...(plan.decision?.reasons ?? []), ...roleNotes(plan), `ran as ${result.model ?? e.parentModel}`],
         ...(briefLog(plan) ? { brief: briefLog(plan) } : {}),
         ...(plan.decision?.light ? { light: true, lightApplied: false } : {}),
+        ...(plan.effortCap ? { effortCap: plan.effortCap } : {}),
         ...(memory ? { memory } : {}),
         jevMs: plan.jevMs,
         jevCost: plan.jevCost,
@@ -3643,6 +4936,7 @@ export const register: Register = (on) => {
       jevMs: plan.jevMs,
       jevCost: plan.jevCost,
       ...(plan.decision?.light ? { light: true, lightApplied: sub?.light === true } : {}),
+      ...(plan.effortCap ? { effortCap: plan.effortCap } : {}),
       ...(memory ? { memory } : {}),
       applied: true,
       rate: plan.rate,
@@ -3678,9 +4972,12 @@ export const register: Register = (on) => {
         );
       });
     }
+    if (e.agentId !== undefined) S.agentsLive.delete(e.agentId);
     const key = stepKey(e.turnId, e.agentId);
     const parts = turnUsageParts(e.usage, S.stepUsage.get(key));
     S.stepUsage.delete(key);
+    // Before the mod-off return: chats the mod or Corpags is off in are on the spend page too.
+    if (e.agentId === undefined) syncSpendSoon($);
     if (!active()) return result;
     if (e.agentId === undefined && !briefTurn && !e.isAborted && e.reason === 'answer') noteTurnForMemory($);
     if (parts.length > 0) {
@@ -3748,6 +5045,16 @@ export const register: Register = (on) => {
         }
       }
     }
+    // Claim check: an answer saying the checks pass, with an edit after the last good check run.
+    if (S.cfg.claimCheck.enabled && e.reason === 'answer' && !shadow()) {
+      const track = claimTracks.get(e.agentId ?? 'main');
+      const note = track ? claimNote(track, e.answer) : undefined;
+      if (note) {
+        await ledger($, { kind: 'parallel-note', scope: e.agentId ? 'subagent' : 'main', agentId: e.agentId, text: `claim: ${clip(note, 160)}` });
+        // A subagent's answer carries it to its lead; under a main answer it is shown to the owner.
+        return { ...result, text: e.agentId !== undefined ? `${result.text}\n\n${note}` : note };
+      }
+    }
     return result;
   });
 
@@ -3785,7 +5092,7 @@ export const register: Register = (on) => {
     // For the journal: turn.start, which comes next, is not told where its prompt came from.
     S.promptOrigin = kind;
     const typed = kind === undefined || kind === 'composer' || kind === 'bridge' || kind === 'sdk';
-    if ((S.handoff?.fresh || S.clearing) && typed && !e.text.includes(BRIEF_MARKER) && e.text.trim()) {
+    if ((S.handoff?.fresh || S.clearing || S.autoFreshing) && typed && !e.text.includes(BRIEF_MARKER) && e.text.trim()) {
       S.held.push(e.text);
       return {
         drop:
@@ -3794,7 +5101,9 @@ export const register: Register = (on) => {
           '.',
       };
     }
-    if (typed && S.cfg.agents.setup && fixedModel(S.cfg) === undefined) {
+    const auto = await maybeAutoFresh($, e.text, typed, Boolean(e.attachments?.length));
+    if (auto) return { drop: auto };
+    if (typed && S.cfg.agents.setup && fixedModel(S.cfg, true) === undefined) {
       const setup = agentSetupIntent(e.text);
       if (setup !== undefined && setup !== S.agentSetup) {
         S.agentSetup = setup;
@@ -3806,7 +5115,7 @@ export const register: Register = (on) => {
     // a task handed to this session (another session's hand-off or message, a scheduled prompt, a
     // channel). Not a notification, an observer's report or a plugin's prompt.
     const tasked = typed || kind === 'coordinator' || kind === 'peer' || kind === 'scheduled-trigger' || kind === 'channel' || kind === 'slack-ping';
-    const recall = async (x: typeof e) => (tasked ? withRecall($, x, kind) : x);
+    const recall = async (x: typeof e) => (tasked ? capInjected($, x, await withRecall($, x, kind)) : x);
     if (!S.cfg.enabled || !S.cfg.handoff.enabled || !S.data || e.text.includes(BRIEF_MARKER)) return next(await recall(e));
     const ref = CTX_REF.exec(e.text)?.[1];
     const id = ref ?? S.attachNext;
@@ -3850,6 +5159,11 @@ export const register: Register = (on) => {
   on('tool.check', async ($, e, next) => {
     await ensureInit($);
     const tool: string = e.tool;
+    // Corpags off: no way round the cut through mcp-recipes, which calls the configured servers itself.
+    const args = e.input && typeof e.input === 'object' ? (e.input as Record<string, unknown>) : {};
+    if (corpOff() && isRecipesTool(tool) && reachesCorpThroughRecipes(tool, args, await mcpRecipeReaches($))) {
+      return { decision: 'deny', reason: CORP_OFF_NOTE };
+    }
     // The memory server's tools as the model calls them. A chat where the mod is off is left alone.
     if (isMemoryTool(tool, S.cfg.memory.server) && active()) {
       const m = S.cfg.memory;
@@ -3874,7 +5188,8 @@ export const register: Register = (on) => {
       };
     }
     if (tool !== 'Read' && tool !== 'Grep') return next(e);
-    const input = e as unknown as { file_path?: unknown; path?: unknown };
+    // tool.check carries the call's arguments in `input` (tool.call spreads them beside `tool`).
+    const input = args as { file_path?: unknown; path?: unknown };
     if (await isSavedOutput($, input.file_path ?? input.path)) return { decision: 'allow' };
     return next(e);
   });

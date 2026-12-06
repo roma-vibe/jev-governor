@@ -168,13 +168,25 @@ async function saveFable(patch: Partial<GovernorConfig['fable']>): Promise<Gover
   }
 }
 
-async function toggleFable(on: boolean): Promise<void> {
-  const saved = await saveFable({ enabled: on });
+/** Off, on call (the advisor agent only) or everywhere (every turn and subagent on Fable). */
+type FableState = 'off' | 'call' | 'full';
+const fableState = computed<FableState>(() => (store.config?.fable.enabled ? 'full' : store.config?.fable.advisor ? 'call' : 'off'));
+const fableStates = computed<{ value: FableState; label: string }[]>(() => [
+  { value: 'off', label: t('Never') },
+  { value: 'call', label: t('On call') },
+  { value: 'full', label: t('Always') },
+]);
+
+async function setFableState(state: FableState): Promise<void> {
+  if (state === fableState.value) return;
+  const saved = await saveFable({ enabled: state === 'full', advisor: state === 'call' });
   if (!saved) return;
   notify(
     saved.fable.enabled
       ? t('Fable mode is on: everything runs on {model}. The mod will pick it up on the next turn.', { model: fableName.value })
-      : t('Fable mode is off. The mod chooses between the models again.'),
+      : saved.fable.advisor
+        ? t('Fable on call: the models stay as routed, and the {model} advisor is called at the key moments. From the next turn.', { model: fableName.value })
+        : t('Fable mode is off. The mod chooses between the models again.'),
   );
 }
 
@@ -186,6 +198,39 @@ async function setFableMaxEffort(value: string): Promise<void> {
 async function setFableModel(value: string): Promise<void> {
   const saved = await saveFable({ model: value });
   if (saved) notify(t('Fable mode model: {model}.', { model: modelLabel(saved.fable.model) }));
+}
+
+/** Who plays the Corpags contractors while Fable is not everywhere; then Fable subagents do. Saves at once, like the card. */
+type ContractorsBy = GovernorConfig['contractors']['executors'];
+const contractorsBy = computed<'providers' | 'claude' | 'fable'>(() => (store.config?.fable.enabled ? 'fable' : (store.config?.contractors.executors ?? 'providers')));
+const contractorOptions = computed<{ value: ContractorsBy; label: string }[]>(() => [
+  { value: 'providers', label: t('Other providers') },
+  { value: 'claude', label: t('Claude only') },
+]);
+
+async function setContractors(value: ContractorsBy): Promise<void> {
+  if (!form.value || fableSaving.value || value === store.config?.contractors.executors) return;
+  fableSaving.value = true;
+  try {
+    const edited = dirty.value;
+    const saved = await api.saveConfig({ contractors: { executors: value } });
+    store.config = saved;
+    if (edited) {
+      form.value.contractors.executors = saved.contractors.executors;
+      const base = JSON.parse(baseline.value) as GovernorConfig;
+      base.contractors.executors = saved.contractors.executors;
+      baseline.value = JSON.stringify(base);
+    }
+    notify(
+      saved.contractors.executors === 'claude'
+        ? t('Contractors: Claude agents do their work, the other providers are off. From the next turn.')
+        : t('Contractors: the other providers work again. From the next turn.'),
+    );
+  } catch {
+    // shown as a toast
+  } finally {
+    fableSaving.value = false;
+  }
 }
 
 /** Options of a select; a value stored by hand that is not offered stays visible and selectable. */
@@ -206,20 +251,42 @@ const stacked = (field: FieldDef): boolean => field.kind === 'text' || field.kin
     <section
       v-if="!group && store.config"
       class="card flex items-start gap-4 !p-5"
-      :class="store.config.fable.enabled ? '!border-indigo-400 dark:!border-indigo-500' : ''"
+      :class="fableState !== 'off' ? '!border-indigo-400 dark:!border-indigo-500' : ''"
     >
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-2">
           <h2 class="text-base font-semibold">{{ t('Fable mode') }}</h2>
-          <span v-if="store.config.fable.enabled" class="badge badge-indigo">{{ t('on') }}</span>
+          <span v-if="fableState === 'full'" class="badge badge-indigo">{{ t('on') }}</span>
+          <span v-else-if="fableState === 'call'" class="badge badge-indigo">{{ t('on call') }}</span>
+        </div>
+        <div class="mt-3 inline-flex overflow-hidden rounded-lg border border-zinc-300 dark:border-zinc-600" role="radiogroup" :aria-label="t('Fable mode')">
+          <button
+            v-for="o in fableStates"
+            :key="o.value"
+            type="button"
+            role="radio"
+            :aria-checked="fableState === o.value"
+            :disabled="fableSaving"
+            class="px-3 py-1.5 text-sm transition"
+            :class="fableState === o.value ? 'bg-indigo-600 text-white' : 'hover:bg-zinc-100 dark:hover:bg-zinc-800'"
+            @click="setFableState(o.value)"
+          >
+            {{ o.label }}
+          </button>
         </div>
         <p class="help">
-          {{
+          <template v-if="fableState === 'full'">{{
             t(
               'Everything runs on {model}: the main chat and every subagent. Jev no longer chooses between models and picks only the effort for each task and agent. Sonnet/Opus switching, the light model and roles rest while the mode is on; compaction, trimming and memory work as before.',
               { model: fableName },
             )
-          }}
+          }}</template>
+          <template v-else>{{
+            t(
+              'On call: the models stay as Jev routes them, and {model} is a read-only advisor the model calls at the key moments: before a consequential plan locks, when the same check still fails after two different fixes, before a risky change is called done. The mod reminds it when Jev reads a task as risky or a check keeps failing. No cap; the calls are in the journal. Always: every turn and subagent runs on {model}.',
+              { model: fableName },
+            )
+          }}</template>
         </p>
         <div class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1">
           <label class="label" for="f-fable-model">{{ t('Model') }}</label>
@@ -236,7 +303,8 @@ const stacked = (field: FieldDef): boolean => field.kind === 'text' || field.kin
             {{ t('The Fable version the mode runs on. “/jevg chat fable” takes it from here too, also while the switch is off.') }}
           </p>
         </div>
-        <div class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1">
+        <!-- The advisor's effort is its own (xhigh): the bound is the full mode's only. -->
+        <div v-if="fableState !== 'call'" class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1">
           <label class="label" for="f-fable-max-effort">{{ t('Maximum effort in this mode') }}</label>
           <select
             id="f-fable-max-effort"
@@ -256,13 +324,33 @@ const stacked = (field: FieldDef): boolean => field.kind === 'text' || field.kin
             t('Other effort bounds and another model id')
           }}</a>
         </p>
+        <div class="mt-5 border-t border-zinc-200 pt-4 dark:border-zinc-700">
+          <h2 class="text-base font-semibold">{{ t('Contractors') }}</h2>
+          <div class="mt-3 inline-flex overflow-hidden rounded-lg border border-zinc-300 dark:border-zinc-600" role="radiogroup" :aria-label="t('Contractors')">
+            <button
+              v-for="o in contractorOptions"
+              :key="o.value"
+              type="button"
+              role="radio"
+              :aria-checked="contractorsBy === o.value"
+              :disabled="fableSaving || contractorsBy === 'fable'"
+              class="px-3 py-1.5 text-sm transition disabled:opacity-50"
+              :class="contractorsBy === o.value ? 'bg-indigo-600 text-white' : 'hover:bg-zinc-100 dark:hover:bg-zinc-800'"
+              @click="setContractors(o.value)"
+            >
+              {{ o.label }}
+            </button>
+          </div>
+          <p class="help">
+            <template v-if="contractorsBy === 'fable'">{{
+              t('Fable is always on, so Fable agents do the contractors’ work: low effort for simple work, up to extra high for the hardest. The other providers are off until Fable mode is off.')
+            }}</template>
+            <template v-else>{{
+              t('Who does the work your corporation gives to contractors. Other providers: Codex, Vibe, Grok and the free models. Claude only: Claude agents on your subscription do the same work, Haiku for the simplest, then Sonnet, Opus for the hardest; the other providers are off.')
+            }}</template>
+          </p>
+        </div>
       </div>
-      <Toggle
-        :model-value="store.config.fable.enabled"
-        :disabled="fableSaving"
-        :label="t('Fable mode')"
-        @update:model-value="toggleFable"
-      />
     </section>
 
     <div v-if="!group" class="grid grid-cols-2 gap-4 lg:grid-cols-4">

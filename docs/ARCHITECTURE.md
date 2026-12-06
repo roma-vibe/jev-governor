@@ -48,7 +48,11 @@ turn.complete ─► usage → ledger; maybe trigger compaction
 - effort = Jev's expected level if confident, else default; capped by budget
   pressure (2 → `high`, 3 → `medium`); `risky` lifts it to at least `high`;
 - on Sonnet: upgrade if P(opus) ≥ `forceUpgradeAt` (or risky), or ≥
-  `upgradeAt` where the switch is free/cheap;
+  `upgradeAt` where the switch is free/cheap; with `router.mainUpgradeRiskyOnly`
+  on (model ladder, off by default) a warm cache moves up only for a risky turn
+  (P(opus) ≥ `upgradeAt`), and a hard non-risky turn stays on Sonnet with
+  `ladderHint` set on the decision (`LADDER_HINT` in `lib/router.ts` is the note
+  to hand the hard piece to a strong subagent); cheap switch points are unchanged;
 - on Opus: no downgrade unless `router.mainDowngrade` is on (off by default,
   0.3.18; the reason says so); with it on, downgrade only where it pays (`switchEconomics`: the cache
   re-write against the per-turn gain × `expectedTurns`, the turn profile
@@ -83,6 +87,20 @@ the recommended one first; the retry carries `model` and goes through. Ends with
 спрашивать про агентов" / "stop asking about agents" or `/jevg agents setup off`; `/jevg agents
 setup` starts it by command; `agents.setup: false` turns the whole thing off.
 
+The agent limit (`agents.warnAt` 6, `agents.max` 30; 0 turns either off) is checked in `tool.call`
+at every `Agent`/`Task` call, the main loop's and the subagents' alike, against the agents of the
+whole session running now: the engine's `agent.list()` in a live state (pending, running, waiting:
+background agents and the agents subagents start included) plus Agent calls under way whose agent
+is not listed yet. A call is reserved from its `tool.call` until it ends, whichever way, and knows
+its agent once `agent.spawn` started it: counted after the list is in, a call whose agent is listed
+is not counted again (`lib/agentlive.ts`). Without the list (an older engine, a call that is missing
+or throws) it counts the agents the mod saw start in `agent.spawn` and not end in `turn.complete`:
+only those whose end it sees (no teammates, no workflow agents), each let go after an hour at the
+most, and none from before a `/clear`. From `warnAt` the call goes through and the model reads the
+owner's rule (a run above that many agents is agreed in the plan first) after its result; from
+`max` it is refused with the reason. Each case is an `agent-limit` ledger line; in shadow mode the
+line says `applied: false` and the call goes through as it is.
+
 ### Fable mode (`fable.enabled`)
 
 One model for everything, Jev picks only the effort. With the switch at the top of the settings
@@ -113,13 +131,79 @@ on (or off) in a running chat; that turn's ledger entry has `switched` and `rewr
 entries of the mode carry no `pStrong` and the reason `Fable mode: model fixed, effort only`.
 `pathOverrides` can switch it per folder (`{"set":{"fable":{"enabled":true}}}`).
 
+**Helpers (`fable.helpers`, default `routed`).** The rules above for subagents hold only with
+`fable.helpers: 'fable'`. By default only the main chat, its forks (any subagent loop the mod did
+not see spawned as an ordinary subagent, the engine's own forks too) and the handoff brief are
+pinned to Fable; ordinary subagents are routed as without the mode (`fixedModel(cfg, true)` is
+undefined): tier questions, the light model, roles, agent setup, a model named in the call kept,
+their effort still capped by `fable.maxEffort`. Contractor stand-ins are Claude subagents
+(`executorsOf` → `claude`); the scout is offered, the advisor is not (the main chat is Fable). A
+real session in the old mode spent ~87% of its tokens in Fable subagents, hence the default.
+Subagents spawned without a plan are remembered in `S.helpers` so `turn.step` tells them from forks.
+
 A chat can choose for itself, whatever the settings say: `/jevg chat fable` (on, on the settings'
 `fable.model` — also while the mode is off there — and with their maximum effort), `/jevg chat fable:<effort>` (on, with the chat's own maximum, e.g. `fable:max`),
-`/jevg chat default` (off, as if the setting were off), `/jevg chat auto` (the settings again).
+`/jevg chat fable:call` (Fable on call in this chat only, see below),
+`/jevg chat default` (no Fable at all, as if both settings were off), `/jevg chat auto` (the settings again).
 The choice is kept with the chat's other switches in the engine store (`chat:<session>`), so it
 survives a restart or resume and ends with the conversation. It is laid over the resolved
 settings (`withChatFable`, `S.cfg.fable`); what the mod writes to `config.json` always carries
 the file's own `fable` block (`S.fileFable`), never a chat's.
+
+### Fable on call (`fable.advisor`, 0.3.29)
+
+Fable as one read-only agent the model calls at the moments that matter, with the models routed
+as before. The "Fable mode" card in the settings has three states: Never, On call
+(`fable.advisor: true`) and Always (`fable.enabled: true`, the mode above). The advisor is not
+offered in the full mode (`advisorOn`: `advisor` on and `enabled` off): everything is Fable there
+already. Code: `hooks/lib/advisor.ts` (pure) and `advisorNudge`, `spawnCore` in `hooks/register.ts`.
+
+The mod registers two agents of its own with `$.agent.register` (`registerCore`, at session start
+and on `/jevg reload`), whatever `agents.exposeToModel` says. Both have the read-only tools Read,
+Grep, Glob, WebSearch and WebFetch; the model and effort are set again at every spawn:
+
+- `jev-governor:fable-advisor`: model `fable.model`, effort `xhigh`. Gives a second opinion
+  and answers GO, CHANGE or STOP with at most five points, under 600 words. Offered by
+  `agent.offer` only while on call. If the model calls it after on call went off, it runs on
+  `models.strong` (reason "the advisor while Fable on call is off: the strong model").
+- `jev-governor:scout`: model `models.light`, effort `medium`. Pure lookups (files, symbols, call
+  sites, config values, public docs), reports `path:line`, under 400 words. Offered while
+  `router.lightSubagents` is not `off` and the full Fable mode is off. A model named in the call
+  is kept when `router.respectExplicitModel` is on; otherwise it is a light subagent and moves up
+  to the standard model like any other (`router.lightMaxSteps`).
+
+When the mod is active (not in shadow mode, not for a fork) it sets their model itself at the spawn
+(`spawnCore`), without a routing question to Jev; the full Fable mode's fixed model takes the
+normal path instead. There is no cap on advisor calls (large Fable limits,
+the owner's decision). Every call is a `subagent` ledger entry with `agent: "fable-advisor"`
+(or `"scout"`); the advisor's reason is "Fable on call: the advisor".
+
+The Agent tool's description gets a "Choosing the agent (jev-governor)" paragraph (`agentGuide`):
+leave `model` out unless the person asked; lookups go to the scout; key moments go to the advisor
+(only while on call). It is added even when `agents.delegationGuide` is off; that flag controls only
+the brief template. Not added in shadow mode.
+
+Nudges, only while on call, in the main chat (not in a subagent), not in shadow mode. The note is
+added as context after a tool result; each one is a `fable-nudge` ledger entry (`scope: main`):
+
+1. A check that failed three times with a change to the files between each failure. A check is a
+   Bash command or a My Simple Shell `start_run` whose last segment starts a build or test program
+   (`checkSignature`: `npm run check`, `cargo test`, `sh check.sh`…). A change is an Edit, Write,
+   MultiEdit, NotebookEdit, or a Bash `sed -i`, `perl -pi`, `git apply`, `patch -p`, `apply_patch`.
+   A failing retry with nothing changed does not count; a pass resets the check; a failure more
+   than 3 hours after the previous one starts the count over. Once per streak, and not when the
+   advisor was asked after the streak began.
+2. The first tool result of a turn that Jev reads as risky (`risky` of 0.6 or more) or hard
+   (`pStrong` of 0.85 or more). Not when the advisor
+   was asked in this turn, and not again for a continuation (`continuation` of 0.5 or more) within 3
+   main turns of the last note. The thresholds come from 1176 main turns of 2026-11 (about 15% of
+   turns).
+
+`/jevg chat fable:call` (alias `fable:advisor`) puts Fable on call in this chat only. It is stored
+in the chat's `fable` switch as `{ on: false, advisor: true }`, and `withChatFable` then sets
+`advisor` for the chat whatever the file says. `/jevg chat default` stores `{ on: false, advisor: false }`:
+off for both. `/jevg chat` answers "Fable: on call in this chat (...)", and `/jevg status` has a
+"Fable on call: ..." line while it applies.
 
 Verified against the engine (2.1.286): a spawn can only be rewritten to an
 agent type that was offered to the model when the turn began; a hidden or
@@ -136,6 +220,160 @@ tools, measured), so delegating tiny tasks is not free.
 A subagent's first steps can run before its spawn resolves with an id, so
 the per-step effort is matched to its spawn by the task text the subagent's
 transcript opens with.
+
+### Corpags per chat (`/jevg corp off`)
+
+The owner's corporations (Corpags) can be left out of one chat entirely: `/jevg corp off` (back:
+`/jevg corp on`, state: `/jevg corp`). The switch is the chat's own like `/jevg chat`, `corpOff: true`
+in the store under `chat:<session>`, so it survives a restart and a resume and is a `chat` ledger line;
+`corp.enabled` is not touched. While it holds (`corpOff()`: the mod is on in the chat) three things go:
+the consult at the chat's first task (`withCorp`), the `corpags` server's tools from the session's tool
+pool (`tool.list`, the main chat's and every subagent's pool, which is how a subagent gets no corporation;
+the mod adds no brief of its own to a subagent), and the server's section from the prompt's MCP
+instructions (the `mcp_instructions_delta` attachment, the engine's one carrier in 2.1.326, and an
+`mcp_instructions` section; no other attachment or section is touched, so a mentioned README that quotes
+them stays whole; answered with `breakPromptCache` so the change reaches a thread that sent the old text).
+The server itself stays connected (the engine connects it before
+the chat is known), so `/jevg corp on` brings the tools back at the next turn, the instructions at the
+next compaction or new chat. A tool the thread declared already stays declared until a compaction, and
+a call of it is refused. `mcp_servers` lists Corpags in neither list, says in one line that it is off and
+does not connect it, also when asked by an abbreviation (`corp`): the resolved name decides. The limit
+windows still go to the service: they are Claude's, not a chat's. Whatever moves the corp-off state (the
+commands, a config load such as `/jevg reload` or the UI enabling the mod again, a folder's overrides, a
+restored chat) asks the engine to read `tool.list` and the prompt's instructions again (`$.ui.invalidate`).
+Corpags's section ends at the next heading of a server the engine showed (tool pool, or a connect raise for
+one without tools); with no such heading after it the end is ambiguous, so it ends at the next `## `
+heading at all, and never past the block (a top-level heading, or the delta's list of servers gone).
+`lib/corpoff.ts` holds the pure parts.
+
+### Spend sync to Corpags (`corp.spend`, 0.3.30)
+
+Corpags' spend page needs what each chat cost, also the chats it was left out of. With `corp.enabled`
+and `corp.spend` the mod sends one row per ledger file (`POST /api/corp/spend`) at the process's start
+and at a main turn's end, at most once in 10 minutes per process and one run at a time, never waited
+for. It is not gated on the mod being on in the chat, shadow mode or `/jevg corp off`. `lib/spend.ts`
+builds a row from a file's text (costs with `usageCost`, not `computeSavings`, which leaves turns out);
+`lib/spendsync.ts` is the sync over an injected I/O: a cursor of the files' mtimes (`spend-sync.json`),
+batches of 200, the cursor moved only after a 2xx, a row without a project labelled from its
+transcript's first `cwd`. `register.ts` hands it closures over `$.fs` and `$.http.fetch`;
+`scripts/spend-sync.ts` hands it Node's fs and fetch for a backfill that ignores the cursor. Details:
+docs/DATA.md, "Spend sync".
+
+### Parallel work (`agents.splitAt`, `agents.soloEditsAt`, 0.3.31)
+
+Big work (a new project, a large feature) is faster as several agents running at once, and the owner
+accepts the extra cost for the speed. What the ledger showed, 9-23 November 2026: 22% of 676 subagents
+made over 200 tool calls and 56 made over 400 (up to 5000 over 15 hours), against the delegation guide's
+~100; 13 main-chat turns changed files 30 or more times themselves with no subagent. Spawning in
+parallel was already normal (only 11 of 259 large agents ran alone), so the gap is work that grows in
+one place. Code: `hooks/lib/parallel.ts` (pure) and `parallelNote` in `hooks/register.ts`.
+
+Two notes, each a `<parallel-note>` added as context after a tool result, only while the mod is active
+and not in shadow mode:
+
+1. Split note, for a subagent. After `agents.splitAt` tool calls (150; 0 turns it off) it is told to
+   stop at a clean point, leave the code building (commit if it works in a branch or worktree) and end
+   with a report that lists what is done and the rest as separate parts: goal, the files each part alone
+   changes, how to check it. The lead then runs the parts at the same time. If the agent is nearly done
+   or what is left does not divide, it carries on. Sent once more at three times `splitAt` (450), never
+   a third time. The calls are counted per `agentId` (`splitTracks`, the last 200 agents), whether or
+   not the mod routed that subagent.
+2. Solo note, for the main chat. After `agents.soloEditsAt` file edits of its own (20; 0 turns it off)
+   in one turn with no Agent call in that turn, once per turn. An edit is an Edit, Write, MultiEdit or
+   NotebookEdit, or a Bash `sed -i`, `perl -i`, `git apply` or `patch` (`isEditCall`, shared with the
+   Fable nudges). The note tells the chat to split what is left into parallel subagents and keep the
+   integration and the checks itself, and carries the recipe below; one coherent change near its end
+   may carry on.
+
+The recipe, `PARALLEL_RECIPE`, six points: fix the contract first (types, API, schema or file layout
+the parts share); each part gets files it alone changes, and shared files (route lists, index files,
+manifests, migration order) only the lead changes when it integrates; writers in one repository get
+`isolation: "worktree"` or folders of their own; start every independent part in one message and a part
+that needs another's result in the next wave; each part has a check of its own and reports what it
+changed; the lead merges, runs the full check and fixes the seams. Up to 5-6 agents at once is
+normal. It is in the solo note and is appended to the Agent tool's description after the brief
+template (`agents.delegationGuide`, so with that flag off it is not added there).
+
+Every note is a `parallel-note` ledger entry: `scope: subagent` with `agentId` and `text: split: <n>
+tool calls`, or `scope: main` with `text: solo: <n> edits, no subagent: <the turn's text>`. The UI
+Journal filter lists the kind. Details: docs/DATA.md.
+
+### Who plays the contractors (`contractors.executors`, 0.3.35)
+
+Three modes. `providers` (default): the Corpags contractors are agents of other providers, as before.
+`claude`: those providers are off and a Claude subagent plays each contractor, on the owner's
+subscription, its model by how hard the contractor's work is. `fable`: the full Fable mode; Fable
+subagents play them, their effort by how hard the work is. Fable on call changes nothing here.
+
+| Contractor | `claude` | `fable` |
+|---|---|---|
+| free models | Haiku, low | low |
+| Vibe | Sonnet, medium | low |
+| Grok | Sonnet, medium | medium |
+| Vibe on GLM | Sonnet, high | medium |
+| Codex Sol | Opus, high | high |
+| Codex Astra, or `kind: discuss` | Opus, xhigh | xhigh |
+
+Corpags (`services/corp/src/executors.rs`) reads the mode in the mod's settings file and starts no run:
+`delegate` and `ladder` answer the prompt of the subagent to start, whose first line is a
+`<stand-in …/>` marker. A goal's contractor step becomes a chat's step. The mod
+(`hooks/lib/executors.ts`) pins the subagent's model and effort by the marker, sends the chat's mode
+with Corpags calls when it differs from the file (`/jevg chat contractors …`, `/jevg chat fable`), and
+ends the Agent tool's description with the mode. In the default mode nothing is sent or added.
+
+### Contractor pipeline (`contractors.pipeline`, off, 0.3.33; limits and Vibe's model 0.3.34)
+
+The owner pays for contractors of other providers (Codex, Mistral Vibe, Grok, through Corpags) and
+wants their limits used without losing quality, so that Claude and Codex spend less. Measured
+2026-11-25 on two hard specs with hidden tests (cron with L/W/# and the day-of-month OR rule, 211
+cases; a spreadsheet evaluator with cycles, lazy IF and error order, 396 cases), at API list prices:
+
+- Opus alone: 100% for $0.38 and $0.77. Haiku alone: 100%, but more tokens than Opus.
+- Vibe on its default model, spec only: 95.7%, 48.8%, 100%, 42.8%; the broken runs passed every
+  public example, so a public-examples check is no gate.
+- Vibe on DeepSeek V4.1 Flash: 8 of 8 runs finished in ~3.3 min for $0.05-0.16 (~$0.10); 7 of 8 at
+  100% (two at 99.6% and 99.8%). Strong unit tests caught one; the other passed them, and a review
+  against the spec by Haiku ($0.04) and by Codex Sol in read mode both named the exact rule. One
+  round back to the same run (`previous`) fixed it for $0.03. GLM 5.3 reached 100% in 4 of 4 runs
+  but for $0.23-0.87; Grok 100% on cron in 11 min, hung on the spreadsheet.
+- Unit tests by Haiku (~$0.07) or Codex Sol in read mode had every expected value right and caught
+  every planted bug; tests by Vibe had 2 of 40 expected values wrong, so the tests stay with them.
+- A spec then costs ~$0.2-0.3 instead of $0.77, Claude's share ~$0.11 (none with Sol for tests and
+  review). The contractors' total tokens are 10-30 times Opus's, almost all cache reads, which is
+  why the count to compare is money and the expensive tiers, not tokens. The lead's own turns
+  (delegate, run the tests, read the results) come on top and were not measured apart.
+
+Code: `hooks/lib/contractors.ts` (pure) and `pipelineCallNote` in `hooks/register.ts`. While the
+switch is on, and the mod active and not in shadow mode: the recipe `PIPELINE_RECIPE` is appended to
+the Agent tool's description, and the main chat gets a `<contractor-note>` with it once per turn
+after `contractors.noteAtEdits` (3; 0 turns it off) edits of code files of its own (by file ending;
+a shell edit counts without a path) when the turn has made no `mcp__corpags__delegate` call. Small
+fixes and glue that need the conversation's context are left to the chat. Each note is a
+`parallel-note` ledger entry with `text: pipeline: <n> code edits, no contractor: <the turn's text>`.
+
+Limits and Vibe's model (0.3.34). The owner's Claude limits are about ten times the contractors',
+so a contractor out of limit must not stop the pipeline, and quality must not drop when it runs on
+Claude alone. The mod reads every Corpags result (its tools, and `corpags/*` recipes through
+mcp-recipes): a `limits` line `- <provider> [limit]: …` marks that contractor out until its full
+window resets (the longest full one; an hour when no reset is named), `[ok]` brings it back, and a
+delegation that ended `limit` marks it out for 5 hours (Corpags' own window for a run's limit); one
+that ended otherwise brings it back. When the state changes it adds one `<contractor-note>` with the
+route left (`route()`): code by Vibe (DeepSeek, then GLM), Grok, Codex Sol, then a Sonnet subagent;
+tests by Haiku or Sol, review by Sol or Haiku; with no Codex tests by Haiku and review by Sonnet;
+with no contractor at all tests by Sonnet, code by Haiku (one fix round back to the same agent) then
+Sonnet, review by Sonnet (Opus for money, sign-in, data or security). The edit note names the route
+too while a contractor is out. Haiku codes only behind Sonnet's tests and review: alone it scored
+100% on every spec measured, at 1.3-1.6 times Opus's tokens but a fraction of the price.
+
+Every `mcp__corpags__delegate` to `vibe` gets its `model` from `vibeModel()`: a new module (no
+`previous`, or one the mod does not know) runs on DeepSeek V4.1 Flash; a round that follows two
+DeepSeek rounds of the same chain runs on GLM 5.3 (4 of 4 at 100% in the measurements, at two to
+eight times the price), so the switch costs one failed fix round, not one bad answer that the tests
+may have caught for a reason in the spec. A model the caller named other than DeepSeek is kept.
+The next new module starts on DeepSeek again. The chains are kept in memory by run id (the id
+from the result line "Delegation `<id>` to Mistral Vibe"), at most 200; after `VIBE_ROUNDS` (4) the note says to
+move down the order instead of another Vibe round. Ledger: `parallel-note` with `text: limits: …` and
+`text: vibe model: zai-glm-5-3 (round <n>)`.
 
 ## Failure behaviour
 
@@ -202,6 +440,8 @@ it would share with this one is the ledger.
 - `hooks/lib/compaction/` — vendored fast-jev-compaction (MIT) + adapter.
 - `hooks/lib/archive.ts` — pruned calls to files, pointers in the compacted history.
 - `hooks/lib/capsule.ts` — the new-chat capsule: turns, Jev turn selection, rendering, paste prompt.
+- `hooks/lib/spend.ts`, `hooks/lib/spendsync.ts` — spend rows from the ledger and their sync to Corpags; `scripts/spend-sync.ts` — the backfill.
+- `hooks/lib/parallel.ts` — parallel work: the recipe, the split note for a subagent, the solo note for the main chat (pure).
 - `ui/` — Vue 3 + Tailwind 4 settings UI and its local server.
 
 ## Long-term memory (`memory.*`)
@@ -239,9 +479,27 @@ Haiku reads the unread turns with the stored facts of both layers, the names of 
 projects and the chat's note so far, and answers `{facts:[{text,type,scope,project?}],session}`.
 Local filters drop progress wording, repeats and secrets; Jev answers `fact_<i>` (noul) per
 candidate (the checking model when Jev is away); a kept fact goes to `dev.…`, to this project, or
-to the named project's memory (not when that memory already holds it). The chat's note is one fact
-tagged `session` + `chat-<id>`, written once and updated in place; a project keeps the notes of
-its last 30 chats.
+to the named project's memory (not when that memory already holds it). One fact per topic: the
+stored facts (the newest 60) are shown with their ids, the model leaves out a candidate that says
+less than a stored one, and one that says it more precisely names it in `replaces` (the old one
+is retired as `superseded`). Locally only a near repeat (80% of the words) is dropped: a fact on a
+stored fact's topic that says something else is kept. `replaces` retires a fact only when it was
+shown, lives in the memory the new fact goes to, and is neither pinned nor `core` (a project fact
+never retires the person's pinned rule); otherwise the fact is saved as new
+(`lib/factsave.ts`). A fact whose copy its memory already holds is not added again, also when it
+replaces one: only the retirement is done, which an earlier save may have left undone. The chat's
+note is one fact tagged `session` + `chat-<id>`, written once and updated in place; a project
+keeps the notes of its last 30 chats.
+
+A turn is known by its prompt, so a turn that goes on after it was read (a background agent's
+hand-back extends the last turn under the same prompt) keeps its key. The last turn read is
+marked with a hash of its answer (`memory-read.json` `last`): when that turn changed, the next
+reading takes it once more, beside any unread turns and marked "read before" in the prompt, and the
+note is rewritten to the state it ended in. Its new answer counts however short ("Both passed.
+Shipped."); the 40-character floor holds only for turns not read yet. A turn that finishes while a
+reading runs stays counted, the quiet-stretch timer is set after every finished turn, and a reading
+skipped because another one ran sets the quiet-stretch timer again once that one ends, so the last
+turns of a chat are always read.
 
 Not through MCP: `$.mcp.call` runs under the session's permission mode (the auto-mode classifier
 refused the mod's `list_facts`, 128 of 362 readings), passes the mod's own tool hooks, and uses the

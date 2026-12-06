@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { criticQuestions, extractPrompt, keptByJev, parseCandidates, parseSessionNote, type Candidate } from '../hooks/lib/autosave.ts';
 import { isMemoryTool, looksDown, memoryBlock, personalNotes, projectNotes, recallTask, sessionNotes, type Layers } from '../hooks/lib/memory.ts';
-import { findProject, link, memoryIds, mentioned, mergeProjects, noteProject, readRegistry, relatedOf, syncMemories, unlink } from '../hooks/lib/memreg.ts';
+import { dropSpares, findProject, isSpareRoot, link, memoryIds, mentioned, mergeProjects, noteProject, readRegistry, relatedOf, syncMemories, unlink } from '../hooks/lib/memreg.ts';
 import {
   chatTag,
   factType,
@@ -170,7 +170,7 @@ describe('the notes a prompt gets', () => {
     expect(tight.facts).toBeGreaterThan(0);
   });
 
-  it('picks the person\'s notes: what is marked important, then what the task brought up, then newer preferences', () => {
+  it('picks the person\'s notes: standing rules always, then the task\'s, what is marked high, and newer preferences', () => {
     const all = [
       fact('a', 'Old preference.', ['preference'], { updatedAt: '2026-10-01T00:00:00Z' }),
       fact('b', 'New preference.', ['preference'], { updatedAt: '2026-11-05T00:00:00Z' }),
@@ -179,12 +179,35 @@ describe('the notes a prompt gets', () => {
       fact('e', 'A gotcha about one codebase.', ['gotcha'], { importance: { level: 'high' } }),
       fact('f', 'A note of a chat.', ['context', 'session']),
       fact('g', 'Retired.', ['preference'], { status: 'superseded' }),
+      fact('h', 'Core rule.', ['preference'], { importance: { level: 'core' } }),
     ];
     const recalled = [all[4]!, all[0]!];
     // The gotcha about one codebase is not about the person, whatever the recall ranked it.
-    expect(personalNotes(all, recalled, 10).map((n) => n.id)).toEqual(['c', 'd', 'a', 'b']);
-    expect(personalNotes(all, recalled, 2).map((n) => n.id)).toEqual(['c', 'd']);
+    expect(personalNotes(all, recalled, 10).map((n) => n.id)).toEqual(['c', 'h', 'a', 'd', 'b']);
+    // The standing rules do not use up the limit: one place still goes to what the task brought up.
+    expect(personalNotes(all, recalled, 1).map((n) => n.id)).toEqual(['c', 'h', 'a']);
+    expect(personalNotes(all, recalled, 10).filter((n) => n.always).map((n) => n.id)).toEqual(['c', 'h']);
     expect(personalNotes(all, [], 0)).toEqual([]);
+  });
+
+  it('the task\'s notes take half the places, so what is marked high is not pushed out by a weak recall', () => {
+    const prefs = Array.from({ length: 6 }, (_, i) => fact(`r${i}`, `Recalled preference ${i}.`, ['preference']));
+    const highs = Array.from({ length: 3 }, (_, i) => fact(`h${i}`, `High preference ${i}.`, ['preference'], { importance: { level: 'high' }, updatedAt: `2026-11-0${i + 1}T00:00:00Z` }));
+    expect(personalNotes([...prefs, ...highs], prefs, 4).map((n) => n.id)).toEqual(['r0', 'r1', 'h2', 'h1']);
+  });
+
+  it('more standing rules than fit: the newest stay, and the block shows them all outside the other notes\' limits', () => {
+    const rules = Array.from({ length: 15 }, (_, i) => fact(`p${i}`, `Pinned rule number ${i} with some words in it.`, ['preference'], { pinned: true, updatedAt: `2026-11-${String(i + 1).padStart(2, '0')}T00:00:00Z` }));
+    const picked = personalNotes(rules, [], 6);
+    expect(picked).toHaveLength(12);
+    expect(picked[0]!.id).toBe('p14');
+    const project = Array.from({ length: 20 }, (_, i) => ({ text: `Project fact number ${i} with some words in it.` }));
+    const block = memoryBlock(layers({ personal: picked, project }), { ...OPTS, maxFacts: 10 })!;
+    // Twelve rules and still the project's ten: the rules are not counted against the others.
+    expect(block).toMatchObject({ personal: 12, project: 10, facts: 22 });
+    expect(block.text.match(/About the user/g)).toHaveLength(1);
+    // Only standing rules, nothing else found: still a block.
+    expect(memoryBlock(layers({ personal: picked.slice(0, 2) }), OPTS)).toMatchObject({ personal: 2, facts: 2 });
   });
 
   it('keeps the chats\' notes out of the project facts and shows the last ones apart, never this chat\'s own', () => {
@@ -216,6 +239,22 @@ describe('the notes a prompt gets', () => {
 describe('the projects the memory knows', () => {
   const GH = 'repo.github.com.acme.app';
   const LOCAL = 'repo.local.app-444ab903';
+
+  it('a spare folder of the desktop app is no project, and its old entries are dropped', () => {
+    expect(isSpareRoot('/Users/me/.claude/spares/spare-MHD19C')).toBe(true);
+    expect(isSpareRoot('/Users/me/.claude/spares/spare-MHD19C/')).toBe(true);
+    expect(isSpareRoot('/Users/me/.claude/spares/spare-MHD19C/sub')).toBe(false);
+    expect(isSpareRoot('/Users/me/work/spares')).toBe(false);
+    const reg = readRegistry({});
+    noteProject(reg, { id: 'repo.local.app-1', root: '/work/app', at: 't1' });
+    noteProject(reg, { id: 'repo.local.spare-a-2', root: '/Users/me/.claude/spares/spare-A', at: 't1' });
+    noteProject(reg, { id: 'repo.local.spare-b-3', root: '/Users/me/.claude/spares/spare-B', at: 't1' });
+    link(reg, 'repo.local.app-1', 'repo.local.spare-a-2');
+    expect(dropSpares(reg)).toBe(true);
+    expect(reg.projects.map((p) => p.id)).toEqual(['repo.local.app-1']);
+    expect(reg.projects[0]!.related).toEqual([]);
+    expect(dropSpares(reg)).toBe(false);
+  });
 
   it('keeps a folder\'s older memory as an alias when the project gets a remote', () => {
     const reg = readRegistry(undefined);
