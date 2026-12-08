@@ -5,7 +5,8 @@
 // - `limitPruning`: puts calls back until at most `maxPruneRatio` is removed.
 
 import { noulAnswer } from './request.ts';
-import { collectToolCalls, estimateTokens, fitState } from './state.ts';
+import { fitState } from './fit.ts';
+import { collectToolCalls, estimateTokens } from './state.ts';
 import type {
   CallAnswer,
   CallDecision,

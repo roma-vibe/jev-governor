@@ -84,3 +84,11 @@ Every function runs inside a hook on each tool call: it never throws, whatever i
 200,000 characters before any regex, and no regex may backtrack worse than linearly on long lines.
 In `claimsPass`, words such as `green`, `pass`, `passed` match only as whole words (`protests are green`
 is no claim).
+
+## The firm form (`hooks/lib/claimverify.ts`)
+`ClaimTrack` gains `lastLook` (a page read or screenshot of a browser or screen tool, `isLookCall`).
+`claimNote(track, answer, verify = true)`: the pass notes above come first; with `verify` on, an answer
+with a "verified / проверено / работает" claim (`verifyClaim`) gets `<claim-note>Not verified: the answer
+claims "<sentence>", but ...` when no `lastOk` or `lastLook` follows the last edit (for a claim about the
+running app only a `lastLook` backs it, edits or not; a plain claim of an agent that edited nothing is left
+alone). Tests: `tests/claimcheck.verify.test.ts`.

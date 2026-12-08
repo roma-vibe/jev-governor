@@ -15,6 +15,7 @@
 //   confidence. Low budget pressure never forces a downgrade.
 
 import type { Pressure } from './budget.ts';
+import { careReason } from './care.ts';
 import { choice, noul, score, type JevAnswer, type JevQuestions } from './jev.ts';
 import { familyOf, PRICES } from './savings.ts';
 import { EFFORTS, type Effort, type GovernorConfig, type Tier } from './types.ts';
@@ -225,6 +226,8 @@ export function chooseEffort(
   config: GovernorConfig,
   reasons: string[],
   fallback?: Effort,
+  care?: string,
+  task?: string,
 ): Effort {
   let index: number;
   if (signals.effortExpected !== undefined && signals.effortConfidence >= config.router.effortConfidenceAt) {
@@ -241,6 +244,18 @@ export function chooseEffort(
   if (signals.risky >= config.router.riskyAt && index < effortIndex('high')) {
     index = effortIndex('high');
     reasons.push('risky: effort ≥ high');
+  }
+  // A correction or a request for care is never answered at a low effort.
+  const careFloor = effortIndex(config.router.careMinEffort);
+  if (care && index < careFloor) {
+    index = careFloor;
+    reasons.push(`care (${care}): effort ≥ ${config.router.careMinEffort}`);
+  }
+  // A task turn (new work with written requirements) is never answered below `taskMinEffort`.
+  const taskFloor = effortIndex(config.router.taskMinEffort);
+  if (task && index < taskFloor) {
+    index = taskFloor;
+    reasons.push(`task turn (${task}): effort ≥ ${config.router.taskMinEffort}`);
   }
   return clampEffort(index, config);
 }
@@ -286,6 +301,12 @@ export type MainContext = {
   turnProfile?: TurnProfile;
   /** Main turns since the model last changed tier (absent: no switch seen). */
   turnsSinceSwitch?: number;
+  /** The person's request, for care words (absent: only the correction signal counts). */
+  text?: string;
+  /** This turn sets new work (lib/taskturn.ts): why. Runs on the strong model at `taskMinEffort`+. */
+  task?: string;
+  /** A task is in progress and this turn is not clearly light: no move down by the cost model. */
+  taskHold?: string;
 };
 
 /** A typical main turn: tokens it outputs and newly writes to the cache. */
@@ -328,7 +349,12 @@ const usd = (n: number): string =>
 export function decideMain(signals: Signals, ctx: MainContext, config: GovernorConfig): Decision {
   const r = config.router;
   const reasons: string[] = [];
-  if (signals.continuation >= r.continuationAt) {
+  // A correction or a request for care is not a follow-up, whatever Jev says about continuation.
+  const care = careReason(signals, ctx.text, config);
+  // New work is not a follow-up either.
+  const task = r.taskTurns ? ctx.task : undefined;
+  const hold = r.taskTurns ? ctx.taskHold : undefined;
+  if (signals.continuation >= r.continuationAt && !care && !task) {
     if (ctx.previous) {
       reasons.push('follow-up: previous decision kept');
       return { tier: ctx.previous.tier, effort: ctx.previous.effort, switched: false, reasons };
@@ -337,7 +363,9 @@ export function decideMain(signals: Signals, ctx: MainContext, config: GovernorC
     reasons.push('follow-up without a previous decision: nothing changed');
     return { tier: ctx.currentTier, effort: r.defaultEffort, keepEffort: true, switched: false, reasons };
   }
-  const effort = chooseEffort(signals, ctx.pressure, config, reasons, ctx.previous?.effort);
+  // Jev unsure about the effort: the earlier one, but never below `baseEffort`.
+  const fallback = EFFORTS[Math.max(effortIndex(ctx.previous?.effort ?? r.baseEffort), effortIndex(r.baseEffort))]!;
+  const effort = chooseEffort(signals, ctx.pressure, config, reasons, fallback, care, task);
   if (config.fable.enabled) {
     reasons.push('Fable mode: model fixed, effort only');
     return { tier: ctx.currentTier, effort, switched: false, reasons };
@@ -359,7 +387,12 @@ export function decideMain(signals: Signals, ctx: MainContext, config: GovernorC
     // Model ladder: a warm cache is not thrown away for a turn that is merely hard; only a risky one moves.
     const riskyOnly = r.mainUpgradeRiskyOnly && !cheap;
     const forced = signals.pStrong >= r.forceUpgradeAt + up;
-    if ((forced && !riskyOnly) || (risky && signals.pStrong >= r.upgradeAt)) {
+    // A warm cache does not hold a weaker model against a clear P(opus): the ladder keep and the settle wait end here.
+    const sure = signals.pStrong >= r.warmUpgradeAt + up;
+    if (task) {
+      tier = 'strong';
+      reasons.push(`upgrade: task turn (${task}) (${where})`);
+    } else if ((forced && !riskyOnly) || (risky && signals.pStrong >= r.upgradeAt) || sure) {
       tier = 'strong';
       reasons.push(`upgrade: P(opus)=${signals.pStrong.toFixed(2)}${risky ? ', risky' : ''} (${where})`);
     } else if (forced && riskyOnly && !risky) {
@@ -373,9 +406,16 @@ export function decideMain(signals: Signals, ctx: MainContext, config: GovernorC
         reasons.push(`upgrade: P(opus)=${signals.pStrong.toFixed(2)} (${where})`);
       }
     }
+  } else if (task) {
+    reasons.push(`kept opus: task turn (${task})`);
   } else if (!r.mainDowngrade) {
     // Not even under a critical budget: the switch is the person's, and it says no.
     reasons.push('kept opus: moving the main chat to sonnet is off');
+  } else if (care) {
+    reasons.push(`kept opus: care turn (${care}), no move to sonnet`);
+  } else if (hold && ctx.pressure < 3) {
+    // A critical budget may still move a task in progress down (`downgrade: budget critical`).
+    reasons.push(`kept opus: task in progress (${hold})`);
   } else {
     const pStandard = 1 - signals.pStrong;
     const down = DOWNGRADE_BONUS[ctx.pressure];

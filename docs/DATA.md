@@ -101,6 +101,25 @@ and `-grader-2`), and Jev's vote then split between them. Now:
   `status`, `result`/`error`); the folds are in the ledger as `agent-created`
   with `change: "merged"`.
 
+## Checkpoint and owner rules (0.3.37, tuned in the next version)
+
+- `checkpoint`: `enabled` (true), `afterMinutes` (60: the first note of a stretch the owner is silent),
+  `afterSpawns` (20; 8 in 0.3.37: launches since he wrote), `repeatMinutes` (180: a later note of the same
+  stretch, by the clock only; 0 is none), `spawnQuietMinutes` (15: launches within this of his message bring
+  no note), `awayHours` (12: after a message that says he is away, the note asks for an interim result and a
+  hand-over instead of an answer; 0 is never). Why: a replay of 22 owner sessions (1,444 answers, 377
+  launches) gave 82 notes, 41 of them repeats, 9 after "я спать… меня не спрашивай" told the chat to wait for
+  him, and about 5 of 9 launch notes right after he asked for agents. With these values: 49 notes, 40 first
+  notes, 9 repeats, none within 15 minutes of his message, the 4 after an away message in the away wording.
+- `ownerRules`: `enabled` (true), `maxLines` (5), `maxChars` (600), `maxAgeHours` (6), `maxMessages` (8): lines
+  only from his last 8 messages and last 6 hours, whichever leaves fewer (0 turns that limit off). Read from a
+  message (`hooks/lib/ownerrulesfilter.ts`): pasted, injected and code blocks are cut out; a task
+  notification, a `[jev-governor:` text, or more than 1,500 characters of his own words give nothing. A
+  sentence is dropped when it ends in "?", is over 140 characters, has no Cyrillic while he writes Russian
+  (this message, or most of the session's), or keeps no marker once "не только", "только что", "только
+  начал…" and "что/когда … не нужно" are cut out. Replay: 76 lines (36% real constraints) to 32 (72%);
+  lines added to subagent prompts 632 (30%, 215 English-only) to 72 (72%, none English-only).
+
 ## Ledger entries (`kind`)
 
 - `turn` — main-loop decision at the first request of a turn: `model`,
@@ -170,6 +189,12 @@ and `-grader-2`), and Jev's vote then split between them. Now:
   after `contractors.noteAtEdits` code edits of its own in a turn with no contractor delegation.
   0.3.34 adds `text: limits: <provider> out|back, …` (a Corpags result changed a contractor's limit
   state) and `text: vibe model: zai-glm-5-3 (round <n>)` (a Vibe round the mod moved to GLM).
+  Discipline guards (`discipline`, see docs/ARCHITECTURE.md, "Discipline guards") write `parallel-note` entries too,
+  all `scope: main` unless a subagent's commit got the run note (`scope: subagent`, `agentId`):
+  `text: requirements: <n> listed from the task` (an owner task turn filled the checklist; no note yet, `applied` absent),
+  `text: requirements: checklist of <n> at commit` / `... at the final answer` (the checklist was added to a commit result
+  or held a Stop), `text: pending-run: commit while <n> check run(s) pending` (the run note), and
+  `text: pending-run: stop held for check run <id>` (a Stop was blocked once for that run). `applied` is false in shadow mode.
 - `subagent` entries of the mod's own agents (0.3.29) carry `agent: "fable-advisor"` or `agent: "scout"` and
   `subagentType` `jev-governor:fable-advisor` / `jev-governor:scout`. The advisor's `reasons` start with
   "Fable on call: the advisor" (or "the advisor while Fable on call is off: the strong model"); the scout's with
@@ -183,12 +208,21 @@ and `-grader-2`), and Jev's vote then split between them. Now:
 - `compact` also carries `compaction.restored` (calls put back because Jev
   would have removed more than `compaction.maxPruneRatio`) and
   `compaction.via` (`api` / `command`: how our own compaction was started).
+  `compaction.owner` (`{ polls, carried }`, when either is above 0): poll calls
+  (AskUserQuestion) kept whole without asking Jev, and messages the owner typed
+  mid-turn carried into the text of the message they came with, so pruning
+  that message's tool results does not lose them. The owner's own words are
+  folded or abridged only beyond 4000 chars, and then keep their head and tail.
 - `handoff` also has `action: clear` (the chat cleared by `/jevg fresh`) and
   `handoff.fresh` on a capsule `/jevg fresh` made; `handoff.auto` and
   `handoff.newTopic` when auto fresh made it (0.3.28).
 - `trim` also carries `trim.persisted` and `trim.fullChars` when Claude Code
   had already saved a big Bash output to a file and left a 2KB preview: the
-  mod trimmed that file instead (`charsBefore` is then the preview).
+  mod trimmed that file instead (`charsBefore` is then the preview). Since
+  2026-12-06 an applied trim never has `charsAfter` above `charsBefore`: one that
+  would is logged `applied: false`, `skipped: "longer than what it replaced"`.
+  `trim.kind: "cap"` with `trim.cut`: a result over `trim.outputCapChars` cut
+  to its head and tail (`trim.cut` also on a trim row the cap shortened further).
   `trim.kind: "list"` marks a long listing (ls, du, ps, find…) shortened to
   its first and last rows. `trim.skipped` (with `applied: false`): the output
   qualified, but the trim would have removed under 15%, so it stayed whole.
@@ -203,12 +237,21 @@ and `-grader-2`), and Jev's vote then split between them. Now:
   `action`: `recall` (notes for a prompt: `facts` in all, by layer `personal` / `project` / `sessions` (chats' notes) /
   `related`, with the related projects' names), `extract` (a reading of the dialog: `facts` saved of `offered`, by
   layer; `sessions: 1` when the chat's note was written; `text` holds what was saved), `save` (a failed write, or the
-  model's own save call), `start` (the mod started the local service), `refuse` (a model's memory tool refused).
-  `for`: `prompt` (first task of a chat), `subagent`, `turns` / `idle` / `manual` / `handoff` (what set a reading off),
+  model's own save call; 0.3.40: `areas` = area state notes written), `start` (the mod started the local service), `refuse` (a model's memory tool refused).
+  `for`: `prompt` (first task of a chat), `subagent`, `turns` / `idle` / `manual` / `handoff` / `commit` / `compact` (what set a reading off),
   `model` (the model's own call through MCP). `memory` is the project memory id used. `applied: false` in shadow mode
   (asked, nothing added). A `subagent` entry may carry the same `memory` object.
 - `usage` also carries `long` (0.3.5): the part of the turn from steps with a prompt over 100K tokens
   (`input`, `output`, `cacheRead`, `cacheWrite`, `steps`), priced on Haiku 5.5's long rate card.
+- Corpags at a later task (0.3.39, `hooks/lib/corpturn.ts`): `memory` entries with `action: "corp"` carry `consulted`
+  (the corporations were asked on this turn), `why` (`first`, `new-task`, or `skipped:<reason>`: `off`, `not-owner`,
+  `notification`, `subagent`, `light`, `not-task`, `same-task`, `rate`, `cap`), `detail` (what decided it: `pause 5h`,
+  `pause unknown`, `topic 0.08`, `overlap 0.6`), `given` (fact ids sent as `shownFactIds`: already in the chat), `dropped`
+  (owner rules cut from the brief because the chat has them), `files` / `areas` (0.3.40: how many the consult named) and `chars` (the block injected, 0 when skipped). A consult
+  has `applied`/`ok` as before (a failed one: `ok: false`, `error`, nothing injected); a skip has `applied: false`,
+  `ok: true`, no `requestId`. From the first task on, each owner prompt gets one such row. Kept in the store as
+  `corp-state:<session>`: `{ given, consults, lastAt, lastTask, ownerAt }` (ids, count, time of the last consult, its task
+  text cut to 1,500 chars, when the owner last wrote), so a resumed chat does not repeat what it has.
 - Corpags requests (0.3.32, `hooks/lib/request.ts`): the consult's `memory` entry (`action: "corp"`, `ok`)
   carries `requestId`, and `usage`, `turn`, `subagent` and `mod-call` entries carry `req`, the request
   they belong to. A session's current request is its last consult's: the mod's own at the chat's first
@@ -309,6 +352,16 @@ path, first and last entry time, the mod version, counts and dollar sums; no pro
 
 - `excludeProjects` — paths whose sessions send nothing to Jev.
 - `corp.spend` (true, 0.3.30) — per-session spend rows to Corpags while `corp.enabled` is on (see "Spend sync").
+- `corp.laterTasks` (true, 0.3.39), `corp.gapMinutes` (120), `corp.minTurns` (6), `corp.maxPerSession` (8) — a new task of
+  the owner later in a chat is put to Corpags again (see "Corpags at a later task" in ARCHITECTURE.md): after a pause of
+  `gapMinutes` or when its text shares little with the last consulted task, at most once in `minTurns` main turns and
+  `maxPerSession` times a chat. Needs `corp.enabled`.
+- `critic.enabled` (true), `critic.at` (0.6), `critic.gate` (true), `critic.model` (`opus`) — the critic (see "The
+  critic" in ARCHITECTURE.md): on a new project or idea, a big task or a strong turn (Jev's choice at `at` or more), or
+  when the owner asks for it, the main agent starts a separate critic subagent on `model` and the owner decides through
+  a poll; with `gate` the main chat's plans, edits and work agents are refused until he does. Per chat:
+  `/jevg critic on|off` (kept in `chat:<session>` as `criticOff`); the pending critique is kept as `critic-state:<session>`.
+  Journal entries: `kind: 'critic'`.
 - `compaction.maxPruneRatio` (0.8), `compaction.resultPreviewChars` (150).
 - `router.expectedTurns` (4) — turns a move to Sonnet must pay back within.
 - `router.mainDowngrade` (false, 0.3.18) — whether the main chat may be moved from Opus down to Sonnet at
@@ -321,6 +374,42 @@ path, first and last entry time, the mod version, counts and dollar sums; no pro
   turns: each switch rewrites the cache and drops the reasoning kept so far (Opus 5.5 and Sonnet 5.5
   cannot read each other's thinking). A clear upgrade (P ≥ 0.8), a risky task, a critical budget or a
   cold cache still switch.
+- Care turns and the warm-cache keep (next version). Evidence: in one session the owner asked for a careful
+  analysis, the chat went Opus → Sonnet, then "проверь все очень внимательно" was answered on Sonnet at
+  P(opus) 0.85 ("kept sonnet … model ladder (warm cache)") and 6 of 8 turns ran at `low` effort,
+  including a correction (0.82) logged as "Jev unsure, default".
+  - `router.careCorrectionAt` (0.6), `router.careWords` (внимательн, проверь, перепровер, ошибаешься,
+    ошибся, не то, анализ, analy, careful, double-check, double check; matched from a word start, an
+    entry with a space as whole words), `router.careMinEffort` (high): a turn with `correction` at or
+    above the first or a care word is never moved down to Sonnet (`kept opus: care turn (…)`), is not
+    taken for a follow-up, and gets at least `careMinEffort`. A kept decision (Jev down) with a care word
+    gets the effort floor too.
+  - `router.warmUpgradeAt` (0.7): a chat on Sonnet moves up at P(opus) at or above this (plus the
+    budget-pressure penalty) even on a warm cache, past the ladder keep and the settle wait.
+  - `router.baseEffort` (medium): "Jev unsure, default" takes the earlier effort but never one below this.
+  The reason stays in the ledger entry's `reasons`.
+- Task turns (next version, `hooks/lib/taskturn.ts`). Evidence: in the 2026-12-07 A/B the same written
+  Rust specs (~2k chars, "keep every requirement", "extend the test") got P(opus) 0.26-0.29 from Jev on
+  the first turn; the cold cache made the move to Sonnet pay (`downgrade: P(sonnet)=0.73 (cache cold; …)`),
+  the whole task ran on Sonnet at medium, and a blind judge ranked those arms last for dropping a required
+  phrase. The owner's words are the message without tagged insertions (`<system-reminder>`, notifications)
+  and quoted lines.
+  - `router.taskTurns` (true): off, none of the below applies.
+  - A task turn is an owner message (typed: terminal, desktop app, Remote Control; not a notification) that
+    is not clearly light and is the session's first, or has `router.taskMinChars` (400) characters or more,
+    or `router.taskMinRequirements` (2) explicit requirements (list items, or sentences with must / should /
+    keep / add / fix / добавь / сделай / исправь / нужно … about something code-like: a path, a file name,
+    an identifier, a backtick span, a code noun). It runs on Opus (a chat on Sonnet moves up even on a warm
+    cache: `upgrade: task turn (…)`; on Opus `kept opus: task turn (…)`), is not taken for a follow-up, and
+    gets at least `router.taskMinEffort` (high). A decision kept without Jev on a task turn is lifted the same way.
+  - For `router.taskHoldTurns` (10) main turns after it (notifications count), the cost model does not move
+    the main chat down (`kept opus: task in progress (…)`); a critical budget (pressure 3) still may. A clearly
+    light message (a bare "да, делай", thanks, a short status question) is not held; thanks or a status
+    question ends the task, a bare "go on" carries it on. Clearly light: `isShortFollowUp`, up to six words of
+    acknowledgement or greeting, or a status question of at most 120 characters with nothing code-like.
+  - Replay over 2026-12-01…12-07 (607 main turns, 207 on Sonnet): 59 turns (9.7% of all, 28.5% of the Sonnet
+    ones) would have run on Opus instead, 10 as task turns and 49 held; at API list prices that is about $12
+    more on $308 of main-chat spend (+4%). The route keeps `task` and `ownerSeen`.
 - `tools` (0.3.11): `deferIdle` (true), `deferAlso` (Artifact, Workflow, ReportFindings, ScheduleWakeup,
   the plugin/skill suggestion tools, the iOS simulator, visualize, spawn/dismiss task), `keep` ([]),
   `idleDays` (14), `minChars` (800). Every request carries the full text of each listed tool; one used
@@ -386,13 +475,16 @@ path, first and last entry time, the mod version, counts and dollar sums; no pro
   refused); 0 turns either off. Counted over the whole session (background agents and subagents' own
   agents included); ledger kind `agent-limit` (`count`, the verdict in `text`).
 - `memory` (0.3.16 adds): `url` (empty: the key file's `base_url`, else http://127.0.0.1:8787), `keyFile`
-  (`~/.config/mnema-mcp/config.toml`), `personal` (empty: the login), `maxPersonal` (6), `sessionNotes` (true),
+  (`~/.config/mnema-mcp/config.toml`), `personal` (empty: the login), `maxPersonal` (6), `sessionNotes` (true), `areaCards` (0.3.40, true),
   `related` (true), `relatedMax` (2), `relatedAt` (0.6), `autoSaveCheck` (`jev` | `model`), `autoSaveKeepAt` (0.6);
   `autoSaveCheckModel` is `claude-haiku-5-5`, `maxFacts` 14, `maxChars` 3000, `timeoutMs` 4000.
 - `memory` (0.3.5): `enabled` (true since 0.3.17; with no service to be found the memory is simply not used), `server` (`mnema-memory`, the MCP server's name), `autoStart` (true),
   `startCommand` (empty: `scripts/mnema-local.sh start`), `recallOnStart` (true), `recallForSubagents` (true),
   `subagentMinChars` (200), `saveOnHandoff` (true), `autoSave` (true, 0.3.10), `autoSaveModel` (`claude-haiku-5-5`, reads the dialog), `autoSaveCheckModel` (`claude-sonnet-5-5`, checks the few candidates), `autoSaveEveryTurns` (6), `autoSaveIdleMinutes` (3), `autoSaveMaxFacts` (3), `modelTools` (true), `modelRecall` (false), `maxChars` (2500), `maxFacts` (12),
   `timeoutMs` (2500). See README, "Long-term memory".
+- `discipline` (0.3.39): `requirements` (true: list the owner's explicit requirements on his task turn, and say them back once per
+  commit and once before a final answer that follows edits), `pendingRun` (true: hold a Stop once per check run still going while
+  edits are uncommitted, and note a commit made while one is going). See docs/ARCHITECTURE.md, "Discipline guards".
 - `fable` (Fable mode): `enabled` (false), `advisor` (false, 0.3.29: Fable on call), `model` (`claude-fable-5-2`), `maxEffort` (`max`: the highest effort a request of the mode carries). On: every turn and subagent runs on `model`, Jev is
   asked only for the effort (no tier questions; turn and subagent entries carry no `pStrong`). See
   docs/ARCHITECTURE.md, "Fable mode". `advisor` on (with `enabled` off; ignored while `enabled` is on): the models stay as routed, the

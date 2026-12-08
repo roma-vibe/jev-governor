@@ -258,6 +258,8 @@ function details(e: LedgerEntry): string {
     case 'loop':
     case 'inject':
       return String(e.text ?? '');
+    case 'critic':
+      return [e.critic?.event, e.critic?.why, e.critic?.detail, e.text].filter(Boolean).join(' · ');
     case 'fable-nudge':
       return [
         e.risky !== undefined ? t('risky {value}', { value: fmtP(e.risky) }) : '',

@@ -756,6 +756,12 @@ export function getSections(): Section[] {
           help: t('Each chat keeps one short note in its project’s memory: what it did, decided and left open. The next chat on the project gets the last three, so it knows where things stand.'),
         },
         {
+          path: 'memory.areaCards',
+          label: t('Area cards'),
+          kind: 'bool',
+          help: t('Corpags roles that own parts of the code get their area’s knowledge: saved facts are tagged with the area they touch, each area keeps a short state note, the memory is also read at a commit and before a compaction, and a consult names the task’s files. Needs the corporations.'),
+        },
+        {
           path: 'memory.related',
           label: t('Related projects'),
           kind: 'bool',

@@ -1,15 +1,28 @@
 // Claim check: "tests pass" at the end of an answer is only worth the run
 // behind it. The mod sees every finished tool call, so it keeps one ClaimTrack
 // per agent (main chat, each subagent): an edit moves lastEdit, a check call
-// moves lastOk or lastFail, and claimNote decides at the end of the turn
-// whether a pass claim in the answer is backed by a check that ran after the
-// last edit. Three notes: no check ran, the last check failed, or files were
-// edited after the last successful check. Pure: no engine, no I/O, no clock;
-// the track is plain JSON data and is mutated in place, one entry per call.
-// Every function also runs on whatever a hook is handed, so arguments are
-// type-checked and text is cut before any regex sees it.
+// moves lastOk or lastFail, a probe lastProbe, a page read lastLook, and
+// claimNote decides at the end of the turn whether a pass claim in the answer
+// is backed by a check that ran after the last edit. Three notes: no check ran,
+// the last check failed, or files were edited after the last successful check.
+// Pure: no engine, no I/O, no clock; the track is plain JSON data and is
+// mutated in place, one entry per call. What a call means lives in
+// claimevidence.ts (shell commands in claimcmd.ts); the "verified / проверено /
+// работает" claims in claimverify.ts. Every function also runs on whatever a
+// hook is handed, so arguments are type-checked and text is cut before any regex sees it.
 
-export type ClaimTrack = { step: number; lastEdit?: number; lastOk?: number; lastFail?: number };
+import { callKind } from './claimevidence.ts';
+import { isHedged, isRelayed, opensWithReport, sentenceAt } from './claimrelay.ts';
+import { verifyClaim, verifyNote } from './claimverify.ts';
+
+export { isCheckCommand } from './claimcmd.ts';
+export { checkOutcome } from './claimevidence.ts';
+
+/**
+ * `lastLook`: the last page read, screenshot or image read; `lastProbe`: the last successful read-only
+ * probe (curl, ffprobe, a My Simple Shell call, another MCP tool), which backs a plain "verified" claim.
+ */
+export type ClaimTrack = { step: number; lastEdit?: number; lastOk?: number; lastFail?: number; lastLook?: number; lastProbe?: number };
 
 export function newClaimTrack(): ClaimTrack {
   return { step: 0 };
@@ -29,151 +42,28 @@ function isRecord(value: unknown): boolean {
   return typeof value === 'object' && value !== null;
 }
 
-/** A field of a tool input; a missing or non-object input has none. */
-function fieldOf(input: unknown, key: string): unknown {
-  if (!isRecord(input)) return undefined;
-  return (input as Record<string, unknown>)[key];
-}
+type StepKey = 'lastEdit' | 'lastOk' | 'lastFail' | 'lastLook' | 'lastProbe';
 
 /** A step recorded on a track; a malformed track has none. */
-function stepOf(track: unknown, key: 'lastEdit' | 'lastOk' | 'lastFail'): number | undefined {
-  const value = fieldOf(track, key);
+function stepOf(track: unknown, key: StepKey): number | undefined {
+  const value = isRecord(track) ? (track as Record<string, unknown>)[key] : undefined;
   return typeof value === 'number' ? value : undefined;
 }
 
-const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
-
-/** A leading `NAME=value` word of a command segment. */
-const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
-
-/** Runner words in front of a command: `npx vitest`, `time npm test`. */
-const RUNNERS = new Set(['npx', 'bunx', 'time']);
-
-/** Runners that name their command after `exec`: `pnpm exec tsc`, `yarn exec vitest`. */
-const EXEC_RUNNERS = new Set(['pnpm', 'yarn']);
-
-/** Commands that are a check on their own. */
-const BARE_CHECKS = new Set(['vitest', 'jest', 'mocha', 'tsc', 'eslint', 'vue-tsc', 'pytest', 'ruff', 'mypy']);
-
-/** Commands that are a check only with one of these second words. */
-const SUB_CHECKS = new Map<string, readonly string[]>([
-  ['cargo', ['test', 'check', 'clippy', 'build', 'nextest']],
-  ['go', ['test', 'vet', 'build']],
-  ['make', ['test', 'check', 'lint']],
-  ['walls', ['check']],
-  ['secbase', ['check']],
-]);
-
-/** Package scripts that run tests, a check, a type check, a linter or a build. */
-const CHECK_SCRIPTS = new Set(['test', 'check', 'typecheck', 'lint', 'build']);
-
-function isCheckScript(script: string): boolean {
-  return CHECK_SCRIPTS.has(script) || script.startsWith('test:') || script.startsWith('check:');
-}
-
-/** `scripts/check.sh` as a command of its own or after `sh`/`bash`. */
-function isCheckScriptPath(word: string): boolean {
-  return word === 'scripts/check.sh' || word === './scripts/check.sh';
-}
-
-/** `vitest`, `cargo test`, `go vet`, `make lint`, `sh scripts/check.sh`, `walls check`. */
-function isCheckWord(tokens: readonly string[], at: number): boolean {
-  const head = tokens[at] ?? '';
-  if (BARE_CHECKS.has(head)) return true;
-  const sub = tokens[at + 1] ?? '';
-  const subs = SUB_CHECKS.get(head);
-  if (subs !== undefined && subs.includes(sub)) return true;
-  if (head === 'sh' || head === 'bash') return isCheckScriptPath(sub);
-  return isCheckScriptPath(head);
-}
-
-/** `npm test`, `npm run <s>`, `pnpm [run] <s>`, `yarn [run] <s>`, `bun run <s>` with a check script. */
-function isPackageCheck(tokens: readonly string[], at: number): boolean {
-  const head = tokens[at] ?? '';
-  const sub = tokens[at + 1] ?? '';
-  const script = tokens[at + 2] ?? '';
-  if (head === 'npm') return sub === 'test' || sub === 't' || (sub === 'run' && isCheckScript(script));
-  if (head === 'bun') return sub === 'run' && isCheckScript(script);
-  if (head === 'pnpm' || head === 'yarn') return sub === 'run' ? isCheckScript(script) : isCheckScript(sub);
-  return false;
-}
+const KIND_KEY: Record<string, StepKey> = { edit: 'lastEdit', look: 'lastLook', ok: 'lastOk', fail: 'lastFail', probe: 'lastProbe' };
 
 /**
- * One command segment: any number of leading env assignments and one runner
- * word with its flags are dropped, then what is left has to start with a check
- * (`rg vitest` and `cat tests/a.test.ts` only mention one).
+ * Records one finished call on the agent's track. Every call advances the step; an edit of code moves
+ * lastEdit (a doc or scratch edit does not), a check moves lastOk or lastFail when its outcome is known,
+ * a page or image read lastLook, a successful probe lastProbe. `failed` is the engine's error flag: a
+ * failed call is no evidence. A `get_run` call is always a check result of an earlier `start_run`.
  */
-function isCheckSegment(segment: string): boolean {
-  const tokens = segment.split(/\s+/).filter((token) => token !== '');
-  let at = 0;
-  while (at < tokens.length && ENV_ASSIGN.test(tokens[at] ?? '')) at++;
-  const runner = tokens[at] ?? '';
-  if (EXEC_RUNNERS.has(runner) && tokens[at + 1] === 'exec') at += 2;
-  else if (RUNNERS.has(runner)) at++;
-  while (at < tokens.length && (tokens[at] ?? '').startsWith('-')) at++;
-  return isCheckWord(tokens, at) || isPackageCheck(tokens, at);
-}
-
-/** Whether a shell command runs tests, a type check, a linter, a build or a project check. */
-export function isCheckCommand(command: string): boolean {
-  return textOf(command)
-    .split(/&&|\|\||;|\|/)
-    .some((segment) => isCheckSegment(segment));
-}
-
-/** My Simple Shell: `mcp__my-simple-shell__start_run`, `..._get_run`, or a bare `start_run`. */
-function isRunTool(tool: string): boolean {
-  return tool.endsWith('start_run') || tool.endsWith('get_run');
-}
-
-const EXIT_CODE_LINE = /^Exit code [1-9]\d*/m;
-const EXIT_CODE_ANY = /exit code [1-9]\d*/i;
-const RUN_EXIT_CODE = /"exitCode"\s*:\s*(-?\d+)/;
-const RUN_STATE = /"state"\s*:\s*"([^"]+)"/;
-
-/**
- * The outcome of a check call, from its result text; undefined when the call is
- * not a check or the run is still going. Bash reports failures as "Exit code N";
- * My Simple Shell as a JSON run record where a number wins over the state.
- */
-export function checkOutcome(tool: string, result: string): boolean | undefined {
-  if (typeof tool !== 'string') return undefined;
-  const out = textOf(result);
-  if (tool === 'Bash') return EXIT_CODE_LINE.test(out) || EXIT_CODE_ANY.test(out) ? false : true;
-  if (!isRunTool(tool)) return undefined;
-  const code = RUN_EXIT_CODE.exec(out);
-  if (code !== null) {
-    const digits = code[1];
-    if (digits !== undefined) return Number(digits) === 0;
-  }
-  const state = RUN_STATE.exec(out)?.[1];
-  if (state === 'succeeded') return true;
-  if (state === 'failed') return false;
-  return undefined;
-}
-
-/**
- * Records one finished call on the agent's track. Every call advances the step;
- * an edit-like call moves lastEdit, a check moves lastOk or lastFail when its
- * outcome is known. A `get_run` call is always a check result of an earlier
- * `start_run`, so it needs no command of its own.
- */
-export function noteToolCall(track: ClaimTrack, tool: string, input: Record<string, unknown>, result: string): void {
+export function noteToolCall(track: ClaimTrack, tool: string, input: Record<string, unknown>, result: string, failed = false): void {
   if (!isRecord(track)) return;
   const step = (typeof track.step === 'number' ? track.step : 0) + 1;
   track.step = step;
-  if (typeof tool !== 'string') return;
-  if (EDIT_TOOLS.has(tool)) {
-    track.lastEdit = step;
-    return;
-  }
-  const command = fieldOf(input, 'command');
-  const isCheck =
-    tool.endsWith('get_run') || (typeof command === 'string' && isCheckCommand(command) && (tool === 'Bash' || isRunTool(tool)));
-  if (!isCheck) return;
-  const outcome = checkOutcome(tool, result);
-  if (outcome === true) track.lastOk = step;
-  else if (outcome === false) track.lastFail = step;
+  const kind = callKind(tool, input, textOf(result), failed === true);
+  if (kind !== undefined) track[KIND_KEY[kind] as StepKey] = step;
 }
 
 /**
@@ -197,8 +87,9 @@ const PASS_CLAIMS: readonly RegExp[] = [
   /проходят/gi,
   /прошли/gi,
   /код\s+выхода\s+0/gi,
-  /зелён/gi,
-  /зелен/gi,
+  // "зелёный" alone is a colour ("зелёное свечение мониторов"): only next to tests, checks or "всё".
+  /(?:тест\S*|проверк\S*|сборк\S*|\bCI\b|вс[её])\s+(?:\S+\s+)?зел[её]н/gi,
+  /зел[её]н\S*\s+(?:тест|проверк|сборк|CI\b)/gi,
 ];
 
 /** The characters checked in front of a match, and the words that cancel it. */
@@ -210,13 +101,19 @@ function isNegated(text: string, index: number): boolean {
   return NEGATIONS.some((negation) => negation.test(before));
 }
 
-/** Whether the text claims tests, checks, a type check, lint or a build pass. */
+/** A pass claim relayed from an agent's report ("Агент целей закрыл замечания, проверка прошла") is not the agent's own. */
+function isRelayedPass(body: string, index: number, length: number): boolean {
+  const { sentence, at } = sentenceAt(body, index);
+  return isRelayed(sentence, at, length);
+}
+
+/** Whether the text claims tests, checks, a type check, lint or a build pass (itself, not relayed). */
 export function claimsPass(text: string): boolean {
   const body = textOf(text);
   if (body === '') return false;
   for (const claim of PASS_CLAIMS) {
     for (const match of body.matchAll(claim)) {
-      if (!isNegated(body, match.index)) return true;
+      if (!isNegated(body, match.index) && !isRelayedPass(body, match.index, match[0].length)) return true;
     }
   }
   return false;
@@ -234,10 +131,11 @@ function note(body: string): string {
  * The note to append to an answer whose pass claim is not backed by a run, or
  * undefined when the claim is fine. A successful check after the last edit is
  * enough, even if a later check failed; with an edit after the last successful
- * check the "edited after" form wins over a later failure.
+ * check the "edited after" form wins over a later failure. An answer that opens by handing on another
+ * agent's report repeats that agent's run, so its pass claim gets no note.
  */
-export function claimNote(track: ClaimTrack, answer: string): string | undefined {
-  if (!claimsPass(answer)) return undefined;
+function passNote(track: ClaimTrack, answer: string): string | undefined {
+  if (!claimsPass(answer) || opensWithReport(answer)) return undefined;
   const lastEdit = stepOf(track, 'lastEdit');
   const lastOk = stepOf(track, 'lastOk');
   const lastFail = stepOf(track, 'lastFail');
@@ -248,4 +146,20 @@ export function claimNote(track: ClaimTrack, answer: string): string | undefined
   }
   if (lastEdit === undefined) return undefined;
   return note(`files were edited (step ${lastEdit}) after the last successful check (step ${lastOk}).`);
+}
+
+/**
+ * The note for an answer whose claim is not backed: a pass claim without a check run after the last
+ * edit (`passNote`), else, unless `verify` is off, a "verified / works" claim without a check run, a
+ * probe or a page read after it (claimverify.ts), a firmer note that names the claim. An answer that
+ * already says it relays a report or did not run or check something gets no note.
+ */
+export function claimNote(track: ClaimTrack, answer: string, verify = true): string | undefined {
+  if (isHedged(answer)) return undefined;
+  const pass = passNote(track, answer);
+  if (pass !== undefined || !verify) return pass;
+  const claim = verifyClaim(answer);
+  if (claim === undefined) return undefined;
+  const steps = { lastEdit: stepOf(track, 'lastEdit'), lastOk: stepOf(track, 'lastOk'), lastLook: stepOf(track, 'lastLook'), lastProbe: stepOf(track, 'lastProbe') };
+  return verifyNote(steps, claim);
 }

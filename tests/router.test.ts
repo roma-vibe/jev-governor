@@ -175,7 +175,7 @@ describe('decideMain', () => {
 
 describe('decideMain with mainUpgradeRiskyOnly (model ladder)', () => {
   const base = { freeSwitch: false, contextTokens: 120_000, pressure: 0 as const, currentTier: 'standard' as const };
-  const ladder = resolveConfig({ router: { mainDowngrade: true, mainUpgradeRiskyOnly: true } });
+  const ladder = resolveConfig({ router: { mainDowngrade: true, mainUpgradeRiskyOnly: true, warmUpgradeAt: 1 } });
   const hard = signals({ pStrong: 0.95 });
 
   it('keeps the old rule with the key off: a hard turn moves up on a warm cache, no hint', () => {

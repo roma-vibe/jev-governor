@@ -6,7 +6,8 @@ import { describe, expect, it } from 'vitest';
 import { rerunKey } from '../hooks/lib/archive.ts';
 import { redact } from '../hooks/lib/redact.ts';
 import { compact, limitPruning, reductionRatio } from '../hooks/lib/compaction/compact.ts';
-import { collectToolCalls, fitState, resultNote } from '../hooks/lib/compaction/state.ts';
+import { fitState } from '../hooks/lib/compaction/fit.ts';
+import { collectToolCalls, resultNote } from '../hooks/lib/compaction/state.ts';
 import type { HistoryToolCall, JevAsker, Message } from '../hooks/lib/compaction/types.ts';
 
 function chat(calls: number, outputChars = 2000): Message[] {

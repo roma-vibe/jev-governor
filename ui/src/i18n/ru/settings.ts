@@ -465,6 +465,10 @@ export default {
     "Заметок обо мне не больше",
   "How many notes from “About me” a chat gets: what is pinned or important first, then what the task brings up, then the newest preferences. 0: none.":
     "Сколько заметок из «Обо мне» получает чат: сначала закреплённые и важные, потом то, чего касается задача, потом самые новые предпочтения. 0 — ни одной.",
+  "Area cards":
+    "Карточки областей",
+  "Corpags roles that own parts of the code get their area’s knowledge: saved facts are tagged with the area they touch, each area keeps a short state note, the memory is also read at a commit and before a compaction, and a consult names the task’s files. Needs the corporations.":
+    "Роли корпорации, владеющие частями кода, получают знания своей области: сохранённые факты помечаются затронутой областью, у каждой области есть короткая заметка о состоянии, память читается ещё и при коммите и перед сжатием, а запрос к корпорации называет файлы задачи. Нужны корпорации.",
   "Notes of the chats":
     "Заметки о чатах",
   "Each chat keeps one short note in its project’s memory: what it did, decided and left open. The next chat on the project gets the last three, so it knows where things stand.":

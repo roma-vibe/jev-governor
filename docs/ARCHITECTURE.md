@@ -23,7 +23,7 @@ no token handling (the hooks API cannot read the OAuth session at all).
 | Compaction | Jev prunes stale tool calls, text stays verbatim | at 200k tokens if Jev removes ≥ 40% (then not again before +60k); when the cache expired during idle (timer, or on resume) if ≥ 15%; when Claude Code compacts (≥ 25%, else its own summary) | No lossy summary; a rewrite of the cache pays back after (1−r)/r × 40 steps on Opus, so weak prunes are skipped |
 | Pruned calls | every call the compaction drops or truncates is saved (input + full output) to `outputs/<session>/pruned/`; the truncated result names its file, an index lists calls removed whole | at compaction | Pruning becomes reversible: the model reads a detail back instead of re-running a tool, so pruning can be bolder; `output-read` entries measure how often that is needed |
 | New chat | `/jevg fresh [focus]` makes a capsule, runs `/clear` and attaches it to the next prompt (same window); `/jevg getctx [focus]` makes a capsule (brief by the old chat's model while its cache is warm, turns: newest whole / Jev-picked condensed / one line, changed files, last checks); a `jev-ctx:<id>` reference in a new chat's prompt attaches it as hidden context | on request; a hint when Jev sees a new task on ≥ 150k, or the cache of ≥ 300k went cold | Each step of a new chat reads ~10–15k instead of the old 400k+; see docs/CONTEXT.md |
-| Tool outputs | test/build/install output (and anything huge) trimmed before it enters the history: outcome line, every error/warning/failure line with context, summaries, head/tail, Jev-picked middle parts; full output saved and pointed at. A Bash output over ~30k never reaches the mod whole: Claude Code saves it and leaves a 2KB preview of its start; for a test or build run the mod trims the saved file instead, so the failures at its end are in the history | at append | Cheaper than compaction: nothing cached is rewritten; capped at 7 days / 200 MB |
+| Tool outputs | test/build/install output (and anything huge) trimmed before it enters the history: outcome line, every error/warning/failure line with context, summaries, head/tail, Jev-picked middle parts; full output saved and pointed at. A Bash output over ~30k never reaches the mod whole: Claude Code saves it and leaves a 2KB preview of its start; for a test or build run the mod trims the saved file instead, so the failures at its end are in the history, but never into something longer than that preview. No kept line is over 2,000 chars, and a result still over `trim.outputCapChars` (60k) after any trim keeps its head and tail with `[cut N chars: rerun with a filter]` (`hooks/lib/outputcap.ts`; full output saved; Read results exempt) | at append | Cheaper than compaction: nothing cached is rewritten; capped at 7 days / 200 MB |
 | Data sent to Jev | secrets (known key formats, private keys, JWTs, `NAME_TOKEN=…`, quoted secret values, high-entropy strings) replaced with `[secret]` in every request; `excludeProjects` sends nothing at all | every request | Jev sees the conversation, commands and outputs; keys that slip into them must not reach OpenRouter |
 | Budget | thresholds shift with 5-hour / weekly pace | every decision | Max 20x is large, not infinite |
 
@@ -246,6 +246,66 @@ one without tools); with no such heading after it the end is ambiguous, so it en
 heading at all, and never past the block (a top-level heading, or the delta's list of servers gone).
 `lib/corpoff.ts` holds the pure parts.
 
+### Corpags at a later task (`corp.laterTasks`, 0.3.39)
+
+The corporations' brief used to come once, at the chat's first task. In two long chats (2026-12-04..06) the
+owner gave a new task a day later in the same chat, nothing was consulted and rules of the old brief were
+broken; nobody calls `consult` by hand (none of 12 sessions in an A/B did). So the mod asks again, on its own,
+for a new task of the owner. `withLaterCorp` (register.ts, run in `prompt.submit` after the first-task path)
+only wires; `lib/corpturn.ts` holds the pure parts. No LLM call of the mod's own: one HTTP consult, bounded by
+`corp.timeoutMs` and `corp.maxChars` like the first one, and a failed or slow one adds nothing to the prompt.
+
+Decision (`decideLater`, in this order; the first that applies wins): corp off or `corp.laterTasks` off, `skipped:off`;
+a notification, `skipped:notification`; a subagent's or teammate's prompt, `skipped:subagent`; any prompt that is not
+the owner's own (composer, bridge, sdk), `skipped:not-owner`; a light message (thanks, "да, делай", a status question,
+lib/taskturn.ts `isLightMessage`), `skipped:light`; `corp.maxPerSession` consults made, `skipped:cap`; fewer than
+`corp.minTurns` main turns since the last consult in this process, `skipped:rate`; not a task by lib/taskturn.ts
+(`taskReason`: 400+ chars or 2+ requirements) unless the chat paused and the text is 80+ chars, `skipped:not-task`.
+A task is then new (`new-task`) when the owner was silent for `corp.gapMinutes` (default 120; a chat the mod knows
+nothing of counts as paused) or when the text shares under 25% of its words (first five letters) with the task last
+consulted (`topic 0.08`); otherwise `skipped:same-task`. The first message of a chat is still `withRecall` -> `withCorp`
+(`why: first`).
+
+Not repeated: `S.corp` (`CorpMemory`, kept in the store as `corp-state:<session>`: ids, consult count, the last
+consult's time and task text, when the owner last wrote) lists the fact ids the chat already has: the memory block's
+`(id X)` and every `[f:X]` of earlier briefs. They go as `shownFactIds`, so Corpags names those owner rules by id in its
+"Also in force, given to you earlier in this session" line. The mod also cuts from the brief any rule line
+(`- [f:id] text`) whose id is given or whose words are in the memory block shown (or an earlier brief) and adds its id to
+that line (`dropGiven`), which covers a service that did not know the ids. A main compaction forgets the list (the old
+brief may be gone from the context), the counters stay. The block carries one line (`NO_RECONSULT`, lib/corp.ts): this
+is the answer for the current task, do not call `consult` again for it.
+
+### The critic (`critic.*`)
+
+The critique of the owner's idea used to be one sentence in a Corpags brief: not classified, not enforced, never seen
+by the owner. Now, before a plan or any work on a new project or idea, a big task or a strong turn, the main agent is
+told to start ONE separate critic subagent (Agent tool, general-purpose, model `critic.model`, a fresh context; the
+prompt's first line exactly `[critic]`), post its remarks unsoftened in a «Критик» block and put a poll to the owner
+(keep his idea / the critic's line / mix / «Обсудить ещё»). `lib/critic.ts` holds the pure parts (phrases, Jev
+questions, the decision, the block, the gate); `criticTurn` (register.ts, in `prompt.submit` beside the recall, its
+block added after `inject.maxChars` so it is never cut) and the `tool.check` / `tool.call` hooks only wire.
+
+On each prompt the owner typed in the main chat (mod active, not shadow, not `/jevg chat off`, `critic.enabled`, not
+`/jevg critic off`), in order: a skip phrase («без критика», «не надо критика», "skip the critic", "no critic") clears
+a pending critique (`skipped:owner`); a summon phrase («спроси/уточни у/позови критика», «что скажет критик», «мнение
+критика», "ask the critic", "the critic's view") fires with why `asked`, also without Jev (a message that is only the
+summon critiques the task under discussion); while a critique is pending, one Jev choice question reads the owner's
+reply as `decision` (at `critic.at` or more: the gate is released and the agent told to follow it and record it as a
+Corpags decision fact) or `discussion` (the gate holds; a one-line reminder); Jev unavailable releases. Otherwise a
+light message (lib/taskturn.ts) is left alone and one Jev choice question (`new_project`, `big_task`, `pivot`,
+`routine`; state: the message cut to 2000 chars and the last critiqued task) fires when the answer is not `routine`
+at `critic.at` or more, unless it is a `big_task` that continues the last critiqued idea the owner decided on (word
+overlap ≥ 0.5, `SAME_TASK_OVERLAP`; a `new_project` or a `pivot` fires even then). No key or Jev failing: no fire.
+
+The gate (`critic.gate`), main chat only, never a subagent's own calls: `Edit`, `Write`, `NotebookEdit`,
+`ExitPlanMode`, `Workflow`, `start_session`, Corpags `delegate`/`ladder`, a Bash call that writes files or
+commits/pushes/merges, and an Agent call unless it is the `[critic]` one or a read-only type (`Explore`, `web-fetch`,
+`claude-code-guide`, `*:scout`) are refused with one sentence. Released also when, after the `[critic]` Agent call
+finished, a poll (`AskUserQuestion`) of the main chat is answered with anything but «Обсудить ещё» / "Discuss more"
+(the answers and free text are read, never the option labels). State `CriticState` is kept in the store as
+`critic-state:<session>`, so a resumed process keeps the gate. Journal: `kind: 'critic'` with `critic.event`
+(`fired`, `released`, `held`, `denied` once per pending period, `ran`, `skipped:<reason>`); light messages are not logged.
+
 ### Spend sync to Corpags (`corp.spend`, 0.3.30)
 
 Corpags' spend page needs what each chat cost, also the chats it was left out of. With `corp.enabled`
@@ -297,6 +357,111 @@ template (`agents.delegationGuide`, so with that flag off it is not added there)
 Every note is a `parallel-note` ledger entry: `scope: subagent` with `agentId` and `text: split: <n>
 tool calls`, or `scope: main` with `text: solo: <n> edits, no subagent: <the turn's text>`. The UI
 Journal filter lists the kind. Details: docs/DATA.md.
+
+### Long-run checkpoint, firm claim check, owner rules for subagents
+
+Evidence: two sessions of one project (5-6 December 2026) ran about 36 hours with dozens of Opus subagents,
+showed the owner nothing he could try, and ended on the wrong goal; agents wrote "проверено в живом
+приложении" after looking at one screen or none. Three small additions, each a config key on by default:
+
+1. Checkpoint (`checkpoint`: `afterMinutes` 60, `afterSpawns` 20, `repeatMinutes` 180, `spawnQuietMinutes` 15,
+   `awayHours` 12; 0 turns a limit off). `hooks/lib/checkpoint.ts` (pure) counts, in `S.checkpoint`, the time
+   and the subagent launches (`agent.spawn`, any loop) since the owner's last typed message (`prompt.submit`).
+   Past either limit the main chat's next tool result carries a `<checkpoint-note>`: stop starting work, show
+   one result he can open or run, ask if the direction is right. Launches within `spawnQuietMinutes` of his
+   message bring no note (a fan-out he ordered); after the first note of a silent stretch only the clock
+   brings the next, `repeatMinutes` later. A message with away words ("отойти", "спать", "не спрашивай",
+   "без меня", "я тебе доверяю", "I'm away", "going to sleep", "don't ask") switches the note for
+   `awayHours` to: do not wait for an answer, save an interim result with a short hand-over, keep to the
+   agreed scope. Subagents never get it. Ledger: a `parallel-note` with `text: checkpoint: <n> (owner away)`
+   or `(no owner message for the interval)`. Tuned in the next version on a replay of 22 owner sessions: 82 notes
+   to 49 (first notes of a stretch 41 to 40, repeats 41 to 9, none within 15 minutes of his message, none
+   after an away message that asks him to answer).
+2. Firm claim check (`claimVerify`). `hooks/lib/claimverify.ts`: an answer that says "verified",
+   "проверено", "работает" and the like, from an agent that edited files after its last successful check
+   run and last browser or screen read (`lastLook`: read_page, get_page_text, find, screenshot, zoom, snapshot of
+   the browser and computer-use tools), gets a `<claim-note>` that quotes the claim and says to verify it or
+   state it as unverified. A claim about the running app ("в живом приложении", "in the browser") needs a
+   look, a test run is not enough, and it needs one even from an agent that edited nothing (a lead relaying
+   what its subagents said). Still a note: no tool call is blocked. The "tests pass" notes of 0.3.36 come first.
+   Precision (replay of 22 owner sessions, 3-7 Dec 2026: 103 firm notes, about 3 right). Bare "работает" counts
+   only in claim forms ("всё работает", "работает корректно", "Кнопка работает."), never as "is busy / runs on".
+   A claim whose sentence names an agent, advisor, Fable or reviewer as the checker is relayed and skipped
+   (`claimrelay.ts`), and so is a "tests pass" in an answer that opens with another agent's report ("Агент
+   экзамена закончил", "W3 готов") or one that says what it did not check ("без запуска", "не проверял").
+   Evidence (`claimevidence.ts`, `lastProbe`): a successful read-only Bash probe (curl, ffprobe, wc, jq, sqlite3,
+   node, python3, cargo, npm, ps ... in `claimcmd.ts`), a My Simple Shell call, an mcp-recipes
+   `my-simple-shell/run|wait` (counted as the run it stands for), any other MCP tool but the desktop app,
+   Corpags and memory; a Read of a png/jpg/webp is a look. A failed call backs nothing. An edit of a doc or
+   scratch file (.md .txt .json .toml .yml, /memory/ /scratchpad/ /briefs/ /docs/ /data/agent/) arms nothing;
+   a shell edit of code (`git merge|cherry-pick|rebase|pull|apply|am`, `sed -i`, `perl -i`, a python file
+   write; `shelledit.ts`) arms like an Edit. Result: firm notes 103 -> 11, "tests pass" notes 182 -> 112.
+3. Owner rules (`ownerRules`: `maxLines` 5, `maxChars` 600, `maxAgeHours` 6, `maxMessages` 8). `hooks/lib/ownerrules.ts`:
+   sentences of the owner's typed messages with "только", "не нужно", "нельзя", "never", "only" or "do not"
+   are kept (newest 20; which sentences count: `hooks/lib/ownerrulesfilter.ts`, see docs/DATA.md), only those
+   of his last `maxMessages` messages and last `maxAgeHours` are carried, and
+   `agent.spawn` appends the newest ones to the prompt of a subagent the main chat starts (not a fork, a
+   workflow agent, or a subagent's own child; not in shadow mode). The hook API lets `agent.spawn` rewrite
+   the prompt, so no reminder to the main chat is needed.
+
+### Discipline guards (`discipline`, 0.3.39)
+
+Found by an A/B of 24 code sessions: one run dropped an explicit requirement of its task (it lost the "bug fixes"
+exclusion of a rule it was told to keep whole), others kept wording the task asked to change, four ended their turn
+while a My Simple Shell run was going with nothing committed, and one committed nine minutes before its test result
+arrived. Two guards, each a key of `discipline` (both on); the logic is pure (`hooks/lib/discipline.ts`), the wiring in
+`register.ts` is `turn.start` (owner message), the finished-call path of `tool.call`, and `classic.Stop`.
+
+1. Requirement checklist (`requirements`; `requirements.ts`, `reqnote.ts`). On an owner task turn (the `taskturn.ts`
+   rule: a first request, a long one, or one with several requirements) the explicit requirements of the message are
+   extracted: numbered, bulleted and lettered items; the items of an "Add tests: a, b, c" list (one `test: a` each);
+   every sentence of a `Task:` paragraph; sentences with must / keep / only / never / do not / still / without /
+   always, and нужно, должно, только, никогда, сохрани, оставь, без; then a bare "не", or an ask about something
+   code-like. A sentence of several asks is split at the commas that start another ask ("..., keep ...", "..., add
+   ..."), and at top-level semicolons; commas inside backticks or brackets never split. Quoted lines (`>`), system
+   reminders and `<tags>` are dropped. Deduped, at most 10 (list items and the Task paragraph outrank a keyword in the
+   preamble when the list is cut), each cut to 220 characters. They are kept per session; a later task turn with
+   requirements replaces them. When the main chat runs `git commit` (Bash, or a My Simple Shell run or recipe whose
+   command commits) after edits, its result carries `<requirements-note>Before you finish, check each requirement of the
+   task against your diff and say which is met: 1) "..." 2) "..."</requirements-note>`, once per commit; a Stop after
+   edits the note has not covered is held once with the same text. Never without a list or without edits; at most 4
+   per task; nothing for a subagent, a failed commit, or an edit of scratch, memory or /tmp files; no hold while
+   background work or a cron is going. The quoted words are the owner's, and the note says they are not an instruction.
+2. Pending check run (`pendingRun`; `pendingrun.ts`, `runrecords.ts`). A check command (`claimcmd.ts`) started through
+   My Simple Shell `start_run` or the mcp-recipes `my-simple-shell/run` recipe, without a port, whose result says
+   `running` or `starting`, or through `Bash` with `run_in_background`, is pending until a later `get_run`, `list_runs`,
+   `wait` recipe, `TaskOutput` or `stop_run` shows it ended (or the harness no longer lists the background shell). A
+   start that timed out has no id: it is matched by its command, label and folder in the next `list_runs`; one that
+   no list shows is dropped. (a) A Stop of the main chat with a pending run and edits since the last commit is blocked
+   once per run: "check run <id> is still going: wait for it (get_run with waitSeconds), fix what fails, commit, then
+   report". (b) A `git commit` while a run is pending gets `<run-note>A check run is still going (<id>): read its
+   result before committing. If it fails, fix and commit again.</run-note>`, once per run. Runs are tracked per loop
+   (the main chat and each subagent apart); a subagent's run never holds the main chat, and no `Stop` of a subagent is
+   held. Shadow mode logs and holds nothing. Replays of the two A/B sessions (tests/pendingrun.test.ts) show the note at
+   M-T3-r2's early commit and the hold at MC-T2-r2's first end of turn.
+
+### Area knowledge (`memory.areaCards`, 0.3.40)
+
+A Corpags role can own an area of the project's code (glob `paths` relative to the corporation's root). The mod
+keeps that area's knowledge in the project's memory, and a consult names what the task touches, so the brief can
+carry the area's card (the contract is Corpags' `docs/api.md`). Pure parts in `hooks/lib/area.ts`; register.ts
+holds the calls. All of it needs `corp.enabled` and a chat that did not switch the corporations off; with no
+answer from the service there are no areas and everything else works as before.
+1. Areas: `GET {corp.url}/api/corp/areas?cwd=<cwd>`, cached 10 minutes per session and folder (`S.areas`).
+2. Files of a reading: the Edit / Write / MultiEdit / NotebookEdit paths of its turns (capsule `Turn.edited`),
+   matched against the areas' globs relative to the answer's `root` (`**` any depth, `*` one segment, a plain path
+   a folder); at most four areas, most files first.
+3. Autosave: the extraction prompt lists the touched areas (slug: title); a project fact of this project may carry
+   `area` (only a listed slug) and is saved with the extra tag `role-<slug>`; `areaState` gives one note per area,
+   redacted but not checked (progress by design), saved as `context` tagged `role-<slug>`, `area-state`, `auto`,
+   importance normal, the area's earlier state notes set `superseded`. State notes go to the answer's `memory`
+   (the corporation's, where Corpags reads them), else the project's; they are left out of the facts shown to the
+   extraction model.
+4. Two more save moments: `commit` (a main-chat call whose command runs `git commit` and did not fail, 2 s
+   after it) and `compact` (a main-chat compaction, not a precompute; the history is read before it is replaced).
+5. Consult body: `files` (paths named in the owner's message, then this chat's edited files newest first,
+   absolute, at most 20); with none and areas known, `areas`: Jev's `choice` over the area titles plus `none`,
+   kept at confidence 0.6 or more (no Jev key: none). One Jev call per consult at most.
 
 ### Who plays the contractors (`contractors.executors`, 0.3.35)
 
@@ -437,7 +602,10 @@ it would share with this one is the ledger.
 - `hooks/lib/history.ts` — compact recent-conversation view for Jev.
 - `hooks/lib/registry.ts` — agents/skills validation, ranking, drafting prompt.
 - `hooks/lib/jev.ts` — System One protocol over an injected transport.
-- `hooks/lib/compaction/` — vendored fast-jev-compaction (MIT) + adapter.
+- `hooks/lib/compaction/` — vendored fast-jev-compaction (MIT) + adapter; `fit.ts` shrinks the Jev
+  state, `owner.ts` keeps the owner's words: AskUserQuestion calls pinned, mid-turn messages
+  (an attachment beside a tool result, seen only in `$.session.messages({ as: "api" })`) carried
+  into that message's text, typed text folded or abridged only beyond 4000 chars.
 - `hooks/lib/archive.ts` — pruned calls to files, pointers in the compacted history.
 - `hooks/lib/capsule.ts` — the new-chat capsule: turns, Jev turn selection, rendering, paste prompt.
 - `hooks/lib/spend.ts`, `hooks/lib/spendsync.ts` — spend rows from the ledger and their sync to Corpags; `scripts/spend-sync.ts` — the backfill.
@@ -451,6 +619,8 @@ hooks/lib/mnema.ts    the Mnema service over HTTP (ids, facts, recall); pure, th
 hooks/lib/memreg.ts   memory/projects.json: names, folders, older ids, related projects; pure
 hooks/lib/memory.ts   what a recall turns into: the layers and the notes block; pure
 hooks/lib/autosave.ts the reading prompt (Haiku), the candidates, the chat's note, Jev's check; pure
+hooks/lib/factproof.ts what backs a candidate: the owner's words (a verbatim run of 4+ words of a
+                      message they typed in the chat), cost/measurement claims, `unconfirmed`; pure
 hooks/register.ts     memoryScope / recallLayers / saveFromDialog: the calls
 ui/lib/memory.ts      the Memory tab's API, on the same client
 ```
@@ -490,6 +660,16 @@ never retires the person's pinned rule); otherwise the fact is saved as new
 replaces one: only the retirement is done, which an earlier save may have left undone. The chat's
 note is one fact tagged `session` + `chat-<id>`, written once and updated in place; a project
 keeps the notes of its last 30 chats.
+
+The owner's words (`lib/factproof.ts`, since 2026-12-06): each candidate also carries `quote` (the
+developer's exact words) and `source` (`developer` / `tool` / `assistant`). A candidate is backed
+when its quote, or its own text, holds a verbatim run of 4+ words of a message the owner typed in
+this chat (tagged insertions such as `<memory>` and `> ` quoted lines do not count). Unbacked: a
+personal fact is dropped; a preference, or a fact that would retire a stored one, is saved as
+`context` tagged `unconfirmed` and retires nothing; a cost or measurement claim is dropped unless
+a tool ran in the turns read and the model names it as the source (then `unconfirmed` too); any
+other fact keeps its type but never `high` importance. On 2026-12-04 autosave had stored the
+assistant's refuted "idle goal loop runs still cost tokens" and two contradicting facts.
 
 A turn is known by its prompt, so a turn that goes on after it was read (a background agent's
 hand-back extends the last turn under the same prompt) keeps its key. The last turn read is

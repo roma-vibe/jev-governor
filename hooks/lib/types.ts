@@ -155,6 +155,35 @@ export type GovernorConfig = {
     maxEffort: Effort;
     /** Effort used when Jev is not confident. */
     defaultEffort: Effort;
+    /**
+     * The least effort a main turn falls back to when Jev is not confident about the effort: a
+     * lower earlier effort is not carried over (it kept a correction at `low`).
+     */
+    baseEffort: Effort;
+    /**
+     * Care turns: the person corrects the previous answer (`correction` at or above this) or writes a
+     * care word (`careWords`). Such a turn is never moved down to a weaker model and gets at least
+     * `careMinEffort`.
+     */
+    careCorrectionAt: number;
+    careWords: string[];
+    careMinEffort: Effort;
+    /**
+     * Task turns (lib/taskturn.ts): an owner message that sets new work (the session's first, one of
+     * `taskMinChars` or more, or one with `taskMinRequirements` explicit requirements) runs on the
+     * strong model at `taskMinEffort` or more; for `taskHoldTurns` main turns after it the main chat
+     * is not moved down by the cost model, except on a clearly light message.
+     */
+    taskTurns: boolean;
+    taskMinChars: number;
+    taskMinRequirements: number;
+    taskMinEffort: Effort;
+    taskHoldTurns: number;
+    /**
+     * P(strong) at or above which a chat on the standard model moves up even with a warm cache
+     * (the model ladder's keep and the settle wait no longer hold it).
+     */
+    warmUpgradeAt: number;
     /** Effort when Jev cannot be reached and there is no earlier decision (a chat's or a subagent's first turn). */
     fallbackEffort: Effort;
     /**
@@ -350,6 +379,8 @@ export type GovernorConfig = {
     keepDays: number;
     /** Cap on all saved outputs together, in MB; the oldest sessions go first. */
     maxStorageMb: number;
+    /** A tool result still longer than this after any trim keeps its head and tail with a note (full output saved); 0 = never. */
+    outputCapChars: number;
   };
   /** Project pages of the settings UI: discovered and learned commands. */
   projects: {
@@ -415,6 +446,12 @@ export type GovernorConfig = {
     autoSaveCheckModel: string;
     /** Each chat keeps one short note in the project's memory (what it did, decided and left open); the next chats on the project read the last few. */
     sessionNotes: boolean;
+    /**
+     * Area knowledge (Corpags roles that own paths): autosave tags facts with the touched area's role and
+     * keeps a state note per area, saves also at a commit and before a compaction, and a consult names
+     * the files and areas of the task. Needs `corp.enabled`; off: none of it.
+     */
+    areaCards: boolean;
     /** Most notes about the person a prompt gets. */
     maxPersonal: number;
     /**
@@ -484,6 +521,15 @@ export type GovernorConfig = {
     timeoutMs: number;
     maxChars: number;
     /**
+     * A new task of the owner later in a chat is put to the service too (lib/corpturn.ts), not only
+     * the chat's first message: after a pause of `gapMinutes`, or when its text shares little with
+     * the last consulted task. At most once in `minTurns` main turns and `maxPerSession` times a chat.
+     */
+    laterTasks: boolean;
+    gapMinutes: number;
+    minTurns: number;
+    maxPerSession: number;
+    /**
      * Send per-session spend rows from the ledger to the service (`/api/corp/spend`, its spend
      * page): at startup and at a main turn's end, at most once in 10 minutes. On by default.
      */
@@ -517,6 +563,43 @@ export type GovernorConfig = {
    * edited files after its last successful check run (or ran none), gets a note appended to it.
    */
   claimCheck: { enabled: boolean };
+  /**
+   * Claim check, firm form (lib/claimverify.ts): an answer that says "verified", "проверено" or
+   * "работает" after the agent edited files, with no successful check run or browser read since, gets
+   * a `<claim-note>` that quotes the claim and asks to verify it or call it unverified. Needs `claimCheck`.
+   */
+  claimVerify: { enabled: boolean };
+  /**
+   * Discipline guards (lib/discipline.ts). `requirements`: on the owner's task turn the explicit
+   * requirements of the message are listed, and once per commit (and once before a final answer that
+   * follows edits) the agent is told to check each against its diff. `pendingRun`: a check run started
+   * through My Simple Shell (or Bash in the background) and still going holds the end of the turn once
+   * per run while edits are uncommitted, and a `git commit` while it goes gets a note to read its result first.
+   */
+  discipline: { requirements: boolean; pendingRun: boolean };
+  /**
+   * The critic (lib/critic.ts): before a plan or any work on a new project or idea, a big task or a
+   * strong turn (Jev decides, at `at` confidence or more), the main agent starts a separate critic
+   * subagent (model `model`, a fresh context) and the owner decides through a poll; the owner can summon
+   * it on any task or skip it. `gate`: until he decides, the main chat's plans, edits and work agents are refused.
+   */
+  critic: { enabled: boolean; at: number; gate: boolean; model: string };
+  /**
+   * Long-run checkpoint (lib/checkpoint.ts): `afterMinutes` of wall time or `afterSpawns` subagent
+   * launches since the owner last wrote (0: that limit is off; launches within `spawnQuietMinutes` of his
+   * message do not count) put a `<checkpoint-note>` on the main chat's next tool result: stop starting
+   * work, show a result he can try, ask if the direction is right. Later notes of the same silent
+   * stretch come `repeatMinutes` apart (0: none). For `awayHours` after a message that says he is away
+   * the note asks for an interim result and a hand-over instead of waiting for him.
+   */
+  checkpoint: { enabled: boolean; afterMinutes: number; afterSpawns: number; repeatMinutes: number; spawnQuietMinutes: number; awayHours: number };
+  /**
+   * Owner rules for subagents (lib/ownerrules.ts): up to `maxLines` sentences (`maxChars` in all) of
+   * the owner's messages that hold "только", "не нужно", "нельзя", "never", "only" or "do not", added
+   * to the prompt of every subagent the main chat starts; only from his last `maxMessages` messages and
+   * last `maxAgeHours` (0: that limit is off).
+   */
+  ownerRules: { enabled: boolean; maxLines: number; maxChars: number; maxAgeHours: number; maxMessages: number };
   /**
    * Loop guard (lib/loopguard.ts): the same call again and again, or a test run repeated with no
    * edit between, gets a `<loop-note>` appended to its result; `escalate` also raises that loop's
@@ -629,6 +712,7 @@ export type LedgerKind =
   | 'parallel-note'
   | 'loop'
   | 'inject'
+  | 'critic'
   | 'error';
 
 /** One line of ledger/<YYYY-MM-DD>/<session>.jsonl. */
@@ -744,6 +828,8 @@ export type LedgerEntry = {
     archived?: number;
     /** Calls put back because Jev would have removed more than `maxPruneRatio`. */
     restored?: number;
+    /** The owner's words kept whole: poll calls (AskUserQuestion, never asked about) and mid-turn messages carried into the text. */
+    owner?: { polls: number; carried: number };
     /** Old dialog messages folded (Jev asked about `candidates`; `chars` folded away; outputs/<session>/folded/). */
     folded?: {
       candidates: number;
@@ -781,7 +867,7 @@ export type LedgerEntry = {
     memory?: string;
     /** Recall for a prompt: where the prompt came from (the engine's PromptOrigin kind: composer, sdk, coordinator, ...). */
     origin?: string;
-    for?: 'prompt' | 'subagent' | 'handoff' | 'model' | 'turns' | 'idle' | 'manual';
+    for?: 'prompt' | 'subagent' | 'handoff' | 'model' | 'turns' | 'idle' | 'manual' | 'commit' | 'compact';
     ok: boolean;
     /** Facts added to the prompt (recall) or saved (extract). */
     facts?: number;
@@ -795,7 +881,34 @@ export type LedgerEntry = {
     error?: string;
     /** `corp`: the Corpags request the consult opened (its `requestId`), when it answered (0.3.32). */
     requestId?: string;
+    /**
+     * `corp`, one row per owner turn once the chat has had its first task (0.3.39): whether the
+     * corporations were asked on this turn (`consulted`) and why: `first`, `new-task`, or
+     * `skipped:<reason>` (`off`, `not-owner`, `notification`, `subagent`, `light`, `not-task`,
+     * `same-task`, `rate`, `cap`). `detail`: what decided it (`pause 5h`, `topic 0.08`).
+     * `given`: fact ids sent as already in the chat; `dropped`: owner rules cut from the brief
+     * because the chat already has them (named by id in one line instead).
+     */
+    consulted?: boolean;
+    why?: string;
+    detail?: string;
+    given?: number;
+    dropped?: number;
+    /** Extract: area state notes saved; `corp`: files and areas the consult named (0.3.40). */
+    areas?: number;
+    /** Extract: area edges notes saved. */
+    edges?: number;
+    files?: number;
   };
+  /**
+   * `critic` (lib/critic.ts): what the critic did on an owner prompt (`for: 'prompt'`) or a main-chat
+   * call while its gate held (`for: 'call'`). `event`: `fired`, `released`, `held`, `denied` (once per
+   * pending period), `ran` (the critic subagent finished), `skipped:<reason>` (`owner`, `routine`,
+   * `low-confidence`, `same-task`, `no-jev`); light messages are not logged. `why`: the kind
+   * (`new_project`, `big_task`, `pivot`, `asked`) or the reason of a release or hold (`decision`,
+   * `discussion`, `low-confidence`, `no-jev`, `poll`). `detail`: Jev's choice and confidence, or the tool refused.
+   */
+  critic?: { for: 'prompt' | 'call'; event: string; why?: string; detail?: string };
   handoff?: {
     action: 'create' | 'attach' | 'clear' | 'cancel';
     id: string;
@@ -838,7 +951,9 @@ export type LedgerEntry = {
     /** The full output's size then (charsBefore is the preview that would have entered). */
     fullChars?: number;
     /** `list`: a long listing shortened to its first and last rows; `brief`: a successful test or build cut to its outcome; `log`: an output Jev judged to be a log. */
-    kind?: 'list' | 'brief' | 'log';
+    kind?: 'list' | 'brief' | 'log' | 'cap';
+    /** Characters cut from the middle by the output cap (`trim.outputCapChars`); `kind` is `cap` when nothing else trimmed it. */
+    cut?: number;
     /** `log`: Jev's probability that the output is a log, not data. */
     logProb?: number;
     /** Why the output stayed whole although it qualified (the entry is then not applied). */

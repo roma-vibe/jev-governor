@@ -5,7 +5,8 @@
 
 import { compact, limitPruning, reductionRatio, resolveOptions } from './compact.ts';
 import { askFolds, collectFoldCandidates, type FoldDecision, type FoldOptions } from './fold.ts';
-import { collectToolCalls, fitState } from './state.ts';
+import { fitState } from './fit.ts';
+import { collectToolCalls } from './state.ts';
 import type { CompactOptions, CompactResult, JevAsker, Message, ToolResult, ToolUse } from './types.ts';
 
 /** The engine's SessionMessage, structurally: what the mapping relies on. */

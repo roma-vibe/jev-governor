@@ -11,12 +11,17 @@ import type { Message } from './lib/compaction/types.ts';
 
 import { MOD_VERSION } from './lib/version.ts';
 import { autoFreshGo, autoFreshSkip } from './lib/autofresh.ts';
+import { liftForCare } from './lib/care.ts';
+import { liftForTask, ownerPart, viewTask } from './lib/taskturn.ts';
 import { budgetPressure, describePressure, type Pressure } from './lib/budget.ts';
 import { archiveText, editedPath, indexLine, isPointerText, rerunKey, withPointers, type PrunedCall } from './lib/archive.ts';
 import { newLoopState, noteCall, type LoopState } from './lib/loopguard.ts';
+import { afterCall, newDiscipline, onOwnerMessage, onStop, resetDiscipline } from './lib/discipline.ts';
 import { checkOutcome, claimNote, isCheckCommand, newClaimTrack, noteToolCall, type ClaimTrack } from './lib/claimcheck.ts';
 import { escalationNote, noteFailures, parseFailures, recheckNote, suspectCases, type CaseTrack } from './lib/ladder.ts';
 import { capBlocks } from './lib/injectcap.ts';
+import { newCheckpoint, noteOwnerMessage, noteSpawn, ownerAway, takeCheckpoint } from './lib/checkpoint.ts';
+import { addRules, newOwnerRules, withOwnerRules } from './lib/ownerrules.ts';
 import {
   attachedPrompt,
   BRIEF_MARKER,
@@ -37,6 +42,7 @@ import {
 } from './lib/capsule.ts';
 import { planFolds, runCompaction, summarizeCompaction } from './lib/compaction/adapter.ts';
 import { messageChars } from './lib/compaction/compact.ts';
+import { carryQueued, ownerStats, queuedOwnerTexts, type QueuedOwnerText } from './lib/compaction/owner.ts';
 import { applyFolds, DEFAULT_FOLD_OPTIONS, foldArchiveText, foldFileName, foldKeeps, foldStats, type FoldOptions } from './lib/compaction/fold.ts';
 import { resolveLang, systemLocales } from './lib/lang.ts';
 import { coderOf, executorsGuide, executorsInFile, modeToSend, parseChatExecutors, readChatExecutors, standInOf, standsIn, type StandIn } from './lib/executors.ts';
@@ -45,6 +51,8 @@ import { clip, estimateContextTokens, recentHistory, type HistoryMessage } from 
 import { applyRole, briefQuestions, briefVerdict, DELEGATION_GUIDE, agentSetupIntent, denyText, readBrief, setupDenyText, withScopeNote, type BriefSignals, type BriefVerdict } from './lib/brief.ts';
 import { choice, jevAsker, noul, withTimeout, type JevAsker, type JevQuestions, type JevResponse } from './lib/jev.ts';
 import { corpBlock, limitsBody, parseConsult, shownIds } from './lib/corp.ts';
+import { corpMemoryRecord, decideLater, newCorpMemory, dropGiven, forgetGiven, idsIn, noteGiven, readCorpMemory, recordConsult, type CorpDecision } from './lib/corpturn.ts';
+import { afterGateCall, criticRecord, gateDenies, GATE_REASON, newCriticState, onOwnerPrompt, parseCriticArg, pollAnswer, readCriticState, release as releaseCritic, WHY_LABEL } from './lib/critic.ts';
 import { consultedRequest, currentRequest, isConsultTool, rememberAgent, requestId, requestOf, setRequest } from './lib/request.ts';
 import { pushAnswer, refusedAsInvalid, spendState, syncSpend, type SpendIo } from './lib/spendsync.ts';
 import { CORP_OFF_NOTE, cutInstructions, isCorpServer, parseCorpArg, reachesCorpThroughRecipes, serversIn, withoutCorpEntries, withoutCorpTools } from './lib/corpoff.ts';
@@ -53,8 +61,11 @@ import { dropSpares, findProject, isSpareRoot, link, memoryIds, mentioned, noteP
 import { chatTag, isSessionNote, memoryName, mnema, MnemaError, namedProject, personalId, projectId, readMcpConfig, remoteFromGitConfig, SESSION_TAG, type Mnema, type MnemaConfig, type MnemaFact } from './lib/mnema.ts';
 import { displayModel, modelLabel } from './lib/providers.ts';
 import { redact } from './lib/redact.ts';
+import { areaEdgesTags, areaQuestion, areasFresh, areaStateTags, consultFiles, edgeItems, edgesToAdd, isAreaEdges, isAreaState, parseAreaEdges, parseAreas, parseAreaState, pickedArea, roleTag, touchedAreas, type Area, type Areas } from './lib/area.ts';
+import { workEvent } from './lib/workcalls.ts';
 import { criticQuestions, extractPrompt, extractSystem, keptByJev, parseCandidates, parseSessionNote, realTurn, SHOWN_FACTS, turnKey, type Candidate, type KnownFact } from './lib/autosave.ts';
 import { planSave, type ShownFact } from './lib/factsave.ts';
+import { proven } from './lib/factproof.ts';
 import { markOf, readMark, turnsToRead } from './lib/readmark.ts';
 import { AGENT_TOOLS, agentCap, runningAgents, type CapVerdict } from './lib/agentcap.ts';
 import {
@@ -98,6 +109,7 @@ import {
 } from './lib/contractors.ts';
 import { dropStale, observable, startingCalls } from './lib/agentlive.ts';
 import { chunkQuestions, isClaudeSavedOutput, isLogCandidate, isRunnerCommand, LOG_KEY_LINES, logQuestion, persistedOutputPath, MIN_TRIM_GAIN, planTrim, renderTrim, trimKind, worthTrimming, type Chunk } from './lib/trim.ts';
+import { capOutput } from './lib/outputcap.ts';
 import {
   MCP_NOTE_MAX,
   MCP_TOOL,
@@ -186,6 +198,7 @@ import {
   handoffDir,
   active,
   corpOff,
+  criticOn,
   idleCompaction,
   jevKey,
   kTokens,
@@ -532,10 +545,17 @@ async function saveChat($: EngineInterface): Promise<void> {
 
 async function restoreChat($: EngineInterface): Promise<void> {
   try {
-    const saved = (await $.store.get(`chat:${S.session}`)) as { off?: unknown; idle?: unknown; fable?: unknown; executors?: unknown; corpOff?: unknown } | undefined;
+    const saved = (await $.store.get(`chat:${S.session}`)) as { off?: unknown; idle?: unknown; fable?: unknown; executors?: unknown; corpOff?: unknown; criticOff?: unknown } | undefined;
     const fable = readChatFable(saved?.fable);
     const own = readChatExecutors(saved?.executors);
-    S.chat = { off: saved?.off === true, idle: saved?.idle === true, ...(fable ? { fable } : {}), ...(own ? { executors: own } : {}), ...(saved?.corpOff === true ? { corpOff: true as const } : {}) };
+    S.chat = {
+      off: saved?.off === true,
+      idle: saved?.idle === true,
+      ...(fable ? { fable } : {}),
+      ...(own ? { executors: own } : {}),
+      ...(saved?.corpOff === true ? { corpOff: true as const } : {}),
+      ...(saved?.criticOff === true ? { criticOff: true as const } : {}),
+    };
   } catch {
     S.chat = { off: false, idle: false };
   }
@@ -564,6 +584,42 @@ async function restoreRequest($: EngineInterface): Promise<void> {
     if (id) setRequest(S.requests, S.session, id);
   } catch {
     // none kept
+  }
+}
+
+/** What the corporations gave this chat (lib/corpturn.ts), kept in the store so a resumed chat does not repeat it. */
+async function saveCorp($: EngineInterface): Promise<void> {
+  try {
+    await $.store.set(`corp-state:${S.session}`, corpMemoryRecord(S.corp));
+  } catch {
+    // best effort
+  }
+}
+
+async function restoreCorp($: EngineInterface): Promise<void> {
+  if (!S.session || S.corp.session === S.session) return;
+  try {
+    S.corp = readCorpMemory(await $.store.get(`corp-state:${S.session}`), S.session);
+  } catch {
+    S.corp = readCorpMemory(undefined, S.session);
+  }
+}
+
+/** The critic's gate in this chat (lib/critic.ts), kept in the store so a resumed process keeps it. */
+async function saveCritic($: EngineInterface): Promise<void> {
+  try {
+    await $.store.set(`critic-state:${S.session}`, { ...criticRecord(S.critic), savedAt: Date.now() });
+  } catch {
+    // best effort
+  }
+}
+
+async function restoreCritic($: EngineInterface): Promise<void> {
+  if (!S.session || S.critic.session === S.session) return;
+  try {
+    S.critic = readCriticState(await $.store.get(`critic-state:${S.session}`), S.session);
+  } catch {
+    S.critic = readCriticState(undefined, S.session);
   }
 }
 
@@ -785,10 +841,14 @@ async function pressureNow(
 
 // ------------------------------------------------------------- main loop --
 
-async function decideMainTurn($: EngineInterface, text: string): Promise<MainOutcome | undefined> {
+async function decideMainTurn($: EngineInterface, text: string, owner: boolean): Promise<MainOutcome | undefined> {
   const cfg = S.cfg;
   // Fable mode: the model is fixed (turn.step sets it), so only the effort is left to decide.
   const fable = fixedModel(cfg);
+  // New work, or a turn of a task in progress (lib/taskturn.ts); counted on every main turn.
+  const work = viewTask(S.route, { owner, text }, cfg);
+  S.route.task = work.next.task;
+  S.route.ownerSeen = work.next.ownerSeen;
   if (!cfg.router.mainEffort && (fable !== undefined || !cfg.router.mainModel)) return undefined;
   const budget = await pressureNow($);
   const sessionModel = await $.session.model();
@@ -817,7 +877,7 @@ async function decideMainTurn($: EngineInterface, text: string): Promise<MainOut
   // Without Jev's view (no text, a bare "go on", Jev down): the previous decision, else nothing changes.
   const keep = (why: string, local = false): MainOutcome => ({
     decision: S.route.previous
-      ? { ...S.route.previous, switched: false, reasons: [`${why}: previous decision kept`] }
+      ? liftForTask(liftForCare({ ...S.route.previous, switched: false, reasons: [`${why}: previous decision kept`] }, text, cfg), work.task, cfg, fable !== undefined)
       : { tier: current, effort: cfg.router.defaultEffort, keepEffort: true, switched: false, reasons: [`${why}: nothing changed`] },
     pressure: budget.pressure,
     pressureText: budget.text,
@@ -851,7 +911,7 @@ async function decideMainTurn($: EngineInterface, text: string): Promise<MainOut
   // Jev down: the session's own model would be a switch nobody weighed.
   if (!signals) {
     if (S.route.previous || !cfg.router.mainEffort) return keep('Jev unavailable');
-    return { ...keep('Jev unavailable'), decision: fallbackDecision(current, 'Jev unavailable, no earlier decision', cfg) };
+    return { ...keep('Jev unavailable'), decision: liftForTask(fallbackDecision(current, 'Jev unavailable, no earlier decision', cfg), work.task, cfg, fable !== undefined) };
   }
   const decision = decideMain(
     signals,
@@ -863,6 +923,9 @@ async function decideMainTurn($: EngineInterface, text: string): Promise<MainOut
       previous: S.route.previous,
       turnProfile: S.route.turnProfile,
       turnsSinceSwitch: S.route.turnsOnModel,
+      text,
+      ...(work.task ? { task: work.task } : {}),
+      ...(work.hold ? { taskHold: work.hold } : {}),
     },
     cfg,
   );
@@ -1336,6 +1399,47 @@ async function trimResult(
   return trimmed;
 }
 
+type TrimOut = { text: string; entry: Omit<LedgerEntry, 'ts' | 'session'> };
+
+/**
+ * The output cap: a result still longer than `trim.outputCapChars` after any trim keeps its head and
+ * tail around a "[cut N chars: rerun with a filter]" note (lib/outputcap.ts); the full output is
+ * saved to outputs/ first, so the cut part is one grep away. Shadow mode measures only. Undefined:
+ * within the cap (or the cap is off).
+ */
+async function capResult($: EngineInterface, toolUseId: string, original: string, trimmed?: TrimOut): Promise<TrimOut | undefined> {
+  const limit = S.cfg.trim.outputCapChars;
+  const wasTrimmed = trimmed?.entry.applied === true && trimmed.entry.trim !== undefined;
+  const entering = wasTrimmed ? trimmed!.text : original;
+  if (limit <= 0 || entering.length <= limit) return undefined;
+  const call = S.calls.get(toolUseId);
+  // A file read is the range the model asked for, and Claude Code bounds it itself.
+  if (call?.tool === 'Read') return undefined;
+  const live = !shadow();
+  let path = wasTrimmed ? trimmed!.entry.trim!.path : undefined;
+  if (live && !path) {
+    path = `${outputsDir()}/${toolUseId}.txt`;
+    try {
+      await $.fs.write(path, original.length > 3_900_000 ? original.slice(0, 3_900_000) : original);
+    } catch {
+      path = undefined;
+    }
+  }
+  const capped = capOutput(entering, limit, path)!;
+  const tool = call?.tool ?? 'unknown';
+  const lines = (s: string): number => s.split('\n').length;
+  const base: TrimOut['entry'] = wasTrimmed
+    ? trimmed!.entry
+    : { kind: 'trim', scope: call?.agentId ? 'subagent' : 'main', agentId: call?.agentId, text: clip(call?.command ?? tool, 160) };
+  const trim = wasTrimmed
+    ? trimmed!.entry.trim!
+    : { tool, command: call?.command ? clip(call.command, 200) : undefined, charsBefore: original.length, charsAfter: 0, linesBefore: lines(original), linesAfter: 0, outcome: 'cut to its head and tail', jevChunks: 0, kind: 'cap' as const };
+  return {
+    text: capped.text,
+    entry: { ...base, applied: live, trim: { ...trim, charsAfter: capped.text.length, linesAfter: lines(capped.text), cut: capped.cut, ...(path ? { path } : {}) } },
+  };
+}
+
 /** What Jev is told the work is: the subagent's task inside a subagent, else the user's request. */
 function taskFor(call: { agentId?: string } | undefined): string {
   const sub = call?.agentId ? S.subs.get(call.agentId)?.task : undefined;
@@ -1709,6 +1813,15 @@ async function archivePruned(
     messages: withPointers(original, compacted, pruned, paths, S.cfg.compaction.truncateHeadChars, index),
     archived: saved.length,
   };
+}
+
+/** The owner's messages typed mid-turn in the main conversation (the API form shows them); none when unreadable. */
+async function queuedOwner($: EngineInterface): Promise<QueuedOwnerText[]> {
+  try {
+    return queuedOwnerTexts(await $.session.messages({ as: 'api' }));
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -2710,20 +2823,25 @@ async function withRecall<E extends { text: string; context?: readonly string[] 
     $.ui.toast(L(`jev-governor: из памяти добавлено заметок: ${recalled.block!.facts}`, `jev-governor: ${recalled.block!.facts} note(s) recalled from memory`), { timeoutMs: 5000 });
   }
   const withNotes = add ? { ...e, context: [...(e.context ?? []), recalled.block!.text] } : e;
-  return withCorp($, withNotes, task, recalled.block?.text);
+  if (add) noteGiven(S.corp, shownIds(recalled.block!.text), recalled.block!.text);
+  return withCorp($, withNotes, task, recalled.block?.text, 'first');
 }
 
 /**
- * The same first task put to the owner's corporations (Corpags, `corp.enabled`): their packet or
- * brief follows the memory's notes. The notes already shown are named, so they are not repeated.
- * A service that is away or slow costs the prompt nothing but the wait, and is said in the journal.
- * Nothing is asked in a chat that switched them off (`/jevg corp off`).
+ * A task put to the owner's corporations (Corpags, `corp.enabled`): their packet or brief follows
+ * the memory's notes. Everything the chat already has is named (`shownFactIds`), so it is not
+ * repeated, and the owner's rules the brief still repeats are cut from it (lib/corpturn.ts). Asked
+ * for the chat's first task (`why` first) and for a later new task (`withLaterCorp`). A service
+ * that is away or slow costs the prompt nothing but the wait, and is said in the journal. Nothing
+ * is asked in a chat that switched them off (`/jevg corp off`).
  */
-async function withCorp<E extends { text: string; context?: readonly string[] }>($: EngineInterface, e: E, task: string, notes: string | undefined): Promise<E> {
+async function withCorp<E extends { text: string; context?: readonly string[] }>($: EngineInterface, e: E, task: string, notes: string | undefined, why: string, detail?: string): Promise<E> {
   const c = S.cfg.corp;
   if (!c.enabled || !active() || shadow() || S.chat.off || corpOff() || isExcluded(S.cfg, S.cwd, S.home)) return e;
+  S.corpTried = e.text;
   const started = Date.now();
-  const entry = (ok: boolean, more: { facts?: number; chars?: number; error?: string; requestId?: string } = {}) =>
+  const given = [...new Set([...S.corp.given, ...shownIds(notes)])];
+  const entry = (ok: boolean, more: { facts?: number; chars?: number; error?: string; requestId?: string; dropped?: number; files?: number; areas?: number } = {}) =>
     ledger($, {
       kind: 'memory',
       scope: 'main',
@@ -2736,13 +2854,21 @@ async function withCorp<E extends { text: string; context?: readonly string[] }>
         facts: more.facts ?? 0,
         chars: more.chars ?? 0,
         ms: Date.now() - started,
+        consulted: true,
+        why,
+        ...(detail ? { detail } : {}),
+        given: given.length,
+        ...(more.dropped ? { dropped: more.dropped } : {}),
         ...(more.error ? { error: clip(more.error, 200) } : {}),
         ...(more.requestId ? { requestId: more.requestId } : {}),
+        ...(more.files ? { files: more.files } : {}),
+        ...(more.areas ? { areas: more.areas } : {}),
       },
     });
   try {
     const told = modeToSend('mcp__corpags__consult', executors(), executorsInFile(S.cfgRaw));
-    const body = { message: e.text, cwd: S.cwd, depth: c.depth, client: 'claude-code', session: S.session ?? '', shownFactIds: shownIds(notes), ...(told ? { executors: told } : {}) };
+    const area = await consultAreas($, e.text);
+    const body = { message: e.text, cwd: S.cwd, depth: c.depth, client: 'claude-code', session: S.session ?? '', shownFactIds: given, ...(told ? { executors: told } : {}), ...area };
     const response = await withTimeout(
       $.http.fetch(`${c.url}/api/corp/consult`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
       (ms) => $.clock.sleep(ms),
@@ -2755,14 +2881,149 @@ async function withCorp<E extends { text: string; context?: readonly string[] }>
       return e;
     }
     await saveRequest($, consulted.requestId);
-    const block = corpBlock(consulted, c.maxChars);
-    await entry(true, { facts: consulted.facts, chars: block.length, requestId: requestId(consulted.requestId) });
+    const cut = dropGiven(consulted.text, given, `${notes ?? ''}\n${S.corp.shownText}`);
+    const block = corpBlock({ ...consulted, text: cut.text }, c.maxChars);
+    recordConsult(S.corp, { now: Date.now(), mainTurns: S.mainTurns, task: ownerPart(e.text) || task, ids: idsIn(block), text: block });
+    await saveCorp($);
+    await entry(true, { facts: consulted.facts, chars: block.length, requestId: requestId(consulted.requestId), dropped: cut.dropped, files: area.files?.length, areas: area.areas?.length });
     return { ...e, context: [...(e.context ?? []), block] };
   } catch (error) {
     await saveRequest($, undefined);
     await entry(false, { error: errorText(error) });
     return e;
   }
+}
+
+/** Area knowledge (`memory.areaCards`) in this chat: needs the corporations, not switched off for it. */
+function areaCardsOn(): boolean {
+  return S.cfg.memory.areaCards && S.cfg.corp.enabled && !S.chat.off && !corpOff();
+}
+
+/** The Corpags areas of this chat's folder (lib/area.ts), cached per session and folder; undefined: none or no answer. */
+async function loadAreas($: EngineInterface): Promise<Areas | undefined> {
+  if (!areaCardsOn() || !S.cwd) return undefined;
+  const key = `${S.session ?? ''}|${S.cwd}`;
+  if (areasFresh(S.areas, key, Date.now())) return S.areas!.value;
+  let value: Areas | undefined;
+  try {
+    const url = `${S.cfg.corp.url}/api/corp/areas?cwd=${encodeURIComponent(S.cwd)}`;
+    const response = await withTimeout($.http.fetch(url, { method: 'GET' }), (ms) => $.clock.sleep(ms), S.cfg.corp.timeoutMs);
+    value = response.ok ? parseAreas(response.text) : undefined;
+  } catch {
+    value = undefined;
+  }
+  S.areas = { at: Date.now(), key, value: value && value.areas.length > 0 ? value : undefined };
+  return S.areas.value;
+}
+
+/**
+ * What a consult names besides the message: the files of the task (the message's paths, the chat's
+ * edited files), or, with none, the area Jev is sure the task is about. Never throws.
+ */
+async function consultAreas($: EngineInterface, text: string): Promise<{ files?: string[]; areas?: string[] }> {
+  if (!areaCardsOn()) return {};
+  try {
+    const skeleton = buildSkeleton((await $.session.messages()) as unknown as CapsuleMessage[], S.cwd);
+    const files = consultFiles(text, skeleton.files.map((f) => f.path), S.cwd);
+    if (files.length > 0) return { files };
+    const areas = await loadAreas($);
+    if (!areas || !jevKey()) return {};
+    const asked = await askJev($, { task: clip(text, 2_000) }, areaQuestion(areas.areas), S.cfg.jev.timeoutMs, 'corp-area');
+    const picked = asked ? pickedArea(asked.response.answers, areas.areas) : [];
+    return picked.length > 0 ? { areas: picked } : {};
+  } catch {
+    return {};
+  }
+}
+
+/** The areas the turns touched and the memory their state notes go to; none when area cards are off. */
+async function turnAreas($: EngineInterface, turns: readonly { edited: readonly string[] }[], project: string): Promise<{ touched: Area[]; memory: string }> {
+  const areas = await loadAreas($);
+  if (!areas) return { touched: [], memory: project };
+  // At most four areas a reading, so the prompt and the answer stay small.
+  const touched = touchedAreas(areas.areas, turns.flatMap((t) => t.edited), S.cwd, areas.root ?? S.cwd).slice(0, 4);
+  return { touched, memory: areas.memory ?? project };
+}
+
+/** A commit of the main chat: what led to it is read now (area cards on), a moment after the call. */
+function noteCommitForMemory($: EngineInterface): void {
+  if (!autoSaveOn() || !areaCardsOn()) return;
+  $.clock.after(2000, () => {
+    if (Date.now() >= S.memory.saveFailUntil) void saveFromDialog($, 'commit');
+  });
+}
+
+/**
+ * A later message of the owner in a chat (the first task is `withCorp`'s own): a new task is put to
+ * the corporations again, anything else is skipped and the journal says why (lib/corpturn.ts). Only
+ * the owner's own prompts, past the rate limit and the chat's cap; a failed or slow consult adds nothing.
+ */
+async function withLaterCorp<E extends { text: string; context?: readonly string[] }>($: EngineInterface, e: E, origin: string | undefined, typed: boolean): Promise<E> {
+  const c = S.cfg.corp;
+  if (!c.enabled || !active() || shadow() || S.chat.off || corpOff() || isExcluded(S.cfg, S.cwd, S.home) || !S.session) return e;
+  const handled = S.corpTried === e.text;
+  S.corpTried = undefined;
+  if (e.text.includes(BRIEF_MARKER)) return e;
+  const now = Date.now();
+  const wrote = S.corp.ownerAt;
+  // The first task (withCorp's own) is not decided again; the owner's clock is still set by it.
+  if (handled) {
+    if (typed) S.corp.ownerAt = now;
+    if (typed) await saveCorp($);
+    return e;
+  }
+  const verdict: CorpDecision = decideLater(S.corp, { ...(origin ? { origin } : {}), text: e.text, now, mainTurns: S.mainTurns }, S.cfg);
+  if (typed) S.corp.ownerAt = now;
+  let out = e;
+  if (verdict.consult) {
+    out = await withCorp($, e, recallTask(e.text) ?? e.text.slice(0, 160), undefined, verdict.why, verdict.detail);
+  } else {
+    await ledger($, {
+      kind: 'memory',
+      scope: 'main',
+      applied: false,
+      text: clip(e.text, 160),
+      memory: { action: 'corp', for: 'prompt', ok: true, chars: 0, consulted: false, why: verdict.why, ...(verdict.detail ? { detail: verdict.detail } : {}) },
+    });
+  }
+  if (typed && (S.corp.ownerAt !== wrote || verdict.consult)) await saveCorp($);
+  return out;
+}
+
+/**
+ * The critic on a prompt the owner typed in the main chat (lib/critic.ts): the skip and summon
+ * phrases, his reply while the gate holds, and whether a new project, big task or strong turn needs
+ * the critic (one Jev choice question). Returns the block for the prompt's context, if any.
+ */
+async function criticTurn($: EngineInterface, text: string): Promise<string | undefined> {
+  if (!criticOn() || !S.session || text.includes(BRIEF_MARKER)) return undefined;
+  await restoreCritic($);
+  const excluded = isExcluded(S.cfg, S.cwd, S.home);
+  const ask = async (state: object, questions: JevQuestions) => (excluded ? undefined : (await askJev($, state, questions, undefined, 'critic'))?.response.answers);
+  let turn: Awaited<ReturnType<typeof onOwnerPrompt>>;
+  try {
+    turn = await onOwnerPrompt(S.critic, text, S.cfg.critic, ask, Date.now());
+  } catch (error) {
+    await ledger($, { kind: 'error', error: `critic: ${errorText(error)}` });
+    return undefined;
+  }
+  if (turn.changed) await saveCritic($);
+  if (turn.fired) {
+    const label = WHY_LABEL[turn.fired];
+    $.ui.toast(L(`jev-governor: критик вызван — ${label.ru}; «без критика» пропускает`, `jev-governor: critic called — ${label.en}; "no critic" skips it`), { timeoutMs: 6000 });
+  } else if (turn.released && turn.log?.event === 'skipped:owner') {
+    $.ui.toast(L('jev-governor: критик пропущен', 'jev-governor: critic skipped'), { timeoutMs: 4000 });
+  }
+  if (turn.log) {
+    await ledger($, {
+      kind: 'critic',
+      scope: 'main',
+      applied: turn.inject !== undefined || turn.released === true,
+      text: clip(text, 160),
+      critic: { for: 'prompt', event: turn.log.event, ...(turn.log.why ? { why: turn.log.why } : {}), ...(turn.log.detail ? { detail: turn.log.detail } : {}) },
+    });
+  }
+  return turn.inject;
 }
 
 /** A subagent's task with the project's notes on it appended (non-fork, long enough prompt). */
@@ -2848,12 +3109,12 @@ type SaveRun = { text: string; saved: number; offered: number; turns: number; ok
  * project's. Haiku reads and offers; Jev (or, without it, the checking model) drops what is
  * doubtful; a fact a memory already has is not saved twice. Never throws.
  */
-async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manual' | 'handoff'): Promise<SaveRun> {
+async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manual' | 'handoff' | 'commit' | 'compact'): Promise<SaveRun> {
   const none = (text: string, ok = true): SaveRun => ({ text, saved: 0, offered: 0, turns: 0, ok });
   const m = S.cfg.memory;
   if (S.memory.saving) {
     // What this reading would have taken may lie beyond the one running: it is owed once that one ends.
-    if (why === 'idle' || why === 'turns') S.memory.missed = true;
+    if (why !== 'manual' && why !== 'handoff') S.memory.missed = true;
     return none(L('Уже идёт.', 'Already running.'));
   }
   S.memory.saving = true;
@@ -2863,8 +3124,9 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
   let turnsRead = 0;
   try {
     if (!autoSaveOn()) return none(L('Автосохранение выключено или чат не подходит (исключённый проект, наблюдение).', 'Autosave is off or this chat does not qualify (excluded project, shadow mode).'));
-    await loadRead($);
+    // Read first: before a compaction this is the history it is about to replace.
     const messages = (await $.session.messages()) as unknown as CapsuleMessage[];
+    await loadRead($);
     const skeleton = buildSkeleton(messages, S.cwd);
     const seen = new Set(S.memory.readKeys);
     const fresh = skeleton.turns.filter((t) => !ownPrompt(t.user));
@@ -2892,10 +3154,23 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
     const ownTag = chatTag(S.session);
     let projectFacts: MnemaFact[] = [];
     let personalFacts: MnemaFact[] = [];
+    // The touched areas' memory (their state and edges notes): the project's own, or the corporation's.
+    let areaFacts: MnemaFact[] = [];
+    // The area's memory did not answer: its notes are not written this time (the old ones could not be retired).
+    let areaUnread = false;
+    const area = scope.project ? await turnAreas($, unread, scope.project) : { touched: [], memory: '' };
+    const slugs = area.touched.map((a) => a.slug);
+    const areaElsewhere = slugs.length > 0 && area.memory !== scope.project;
     try {
-      [projectFacts, personalFacts] = await withMemory($, async (api) => {
-        const [p, me] = await Promise.all([scope.project ? api.facts(scope.project, { limit: 300 }) : Promise.resolve({ facts: [], total: 0 }), api.facts(scope.personal, { limit: 300 })]);
-        return [p.facts, me.facts];
+      [projectFacts, personalFacts, areaFacts] = await withMemory($, async (api) => {
+        const [p, me, a] = await Promise.all([
+          scope.project ? api.facts(scope.project, { limit: 300 }) : Promise.resolve({ facts: [], total: 0 }),
+          api.facts(scope.personal, { limit: 300 }),
+          // The area's own memory not answering costs its notes this time, never the whole save.
+          areaElsewhere ? api.facts(area.memory, { limit: 300 }).catch(() => undefined) : Promise.resolve(undefined),
+        ]);
+        areaUnread = areaElsewhere && a === undefined;
+        return [p.facts, me.facts, areaElsewhere ? (a?.facts ?? []) : p.facts];
       });
     } catch (error) {
       S.memory.saveFailUntil = Date.now() + AUTOSAVE_RETRY_MS;
@@ -2908,11 +3183,18 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
     const shownFact = (f: MnemaFact, layer: 'personal' | 'project', memory: string): KnownFact & ShownFact => ({ id: f.id, text: f.text, scope: layer, memory, pinned: f.pinned, importance: f.importance?.level });
     const known: (KnownFact & ShownFact)[] = [
       ...personalFacts.filter((f) => !isSessionNote(f)).sort(newest).map((f) => shownFact(f, 'personal', scope.personal)),
-      ...projectFacts.filter((f) => !isSessionNote(f)).sort(newest).map((f) => shownFact(f, 'project', scope.project ?? '')),
+      ...projectFacts.filter((f) => !isSessionNote(f) && !isAreaState(f) && !isAreaEdges(f)).sort(newest).map((f) => shownFact(f, 'project', scope.project ?? '')),
     ];
     const others = reg.projects.filter((p) => p !== self);
     const clean = (text: string): string => redact(text).text;
+    // Each touched area's current edges (one fact an edge, oldest first), shown so the model gives only edges they do not say.
+    const edgesNow = new Map<string, MnemaFact[]>();
+    for (const slug of slugs) {
+      const current = areaFacts.filter((f) => isAreaEdges(f, slug)).sort(newest).reverse();
+      if (current.length > 0) edgesNow.set(slug, current);
+    }
     const built = extractPrompt({
+      areas: area.touched.map((a) => ({ slug: a.slug, title: a.title, edges: edgesNow.get(a.slug)?.map((f) => f.text).join('; ') })),
       project: self?.name ?? S.project,
       turns: unread,
       summary,
@@ -2932,18 +3214,26 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
       }
       return reply.text;
     };
-    const reply = await ask('autosave', m.autoSaveModel, extractSystem(m.autoSaveMaxFacts), built.prompt, 'medium');
+    const reply = await ask('autosave', m.autoSaveModel, extractSystem(m.autoSaveMaxFacts, slugs.length > 0), built.prompt, 'medium');
     if (reply === undefined) {
       S.memory.saveFailUntil = Date.now() + AUTOSAVE_RETRY_MS;
       return none(L('Модель не ответила.', 'The model did not answer.'), false);
     }
-    let candidates = parseCandidates(reply, known, m.autoSaveMaxFacts, clean, others.map((p) => p.name));
+    // What speaks for the owner needs the owner's own words in this chat; an unbacked claim is unconfirmed or left out.
+    const proof = { owner: fresh.map((t) => t.user), toolRan: built.used.some((t) => t.calls > 0) };
+    let candidates = parseCandidates(reply, known, m.autoSaveMaxFacts, clean, others.map((p) => p.name), slugs)
+      .map((c) => proven(c, proof))
+      .filter((c): c is Candidate => c !== undefined);
     // Without a project memory (the home folder) only the person's facts have a place.
     if (!scope.project) candidates = candidates.filter((c) => c.scope === 'personal');
     const note = m.sessionNotes && scope.project ? parseSessionNote(reply, clean) : undefined;
+    // Each touched area's state: progress by design, so it skips the check, but it is redacted.
+    const states = slugs.length > 0 && !areaUnread ? parseAreaState(reply, slugs, clean) : {};
+    // Each area's edges (what to check next time it changes): kept knowledge, redacted, and like the state it skips the check.
+    const edges = slugs.length > 0 && !areaUnread ? parseAreaEdges(reply, slugs, clean) : {};
     const offered = candidates.length;
     if (candidates.length > 0) {
-      const list = candidates.map((c, i) => `${i}. [${c.scope}/${c.type}${c.project ? ` → ${c.project}` : ''}] ${c.text}`).join('\n');
+      const list = candidates.map((c, i) => `${i}. [${c.scope}/${c.type}${c.project ? ` → ${c.project}` : ''}${c.unconfirmed ? ', unconfirmed' : ''}] ${c.text}`).join('\n');
       const conversation = built.prompt.split('Answer with JSON only')[0]!;
       let checked: Candidate[] | undefined;
       // Jev first: one yes/no per candidate, fast and cheap. Away (no key, an outage): the checking model.
@@ -2977,6 +3267,8 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
     const saved: Candidate[] = [];
     let failed = false;
     let noteSaved = false;
+    let statesSaved = 0;
+    let edgesSaved = 0;
     try {
       await withMemory(
         $,
@@ -2988,10 +3280,11 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
             const target = c.scope === 'personal' ? scope.personal : (other?.id ?? scope.project!);
             // A project the chat is not in: its stored facts are read once, so the same thing is not saved there twice.
             if (other && !otherFacts.has(other.id)) otherFacts.set(other.id, (await api.facts(other.id, { limit: 300 })).facts);
-            const held = (other ? otherFacts.get(other.id)! : target === scope.personal ? personalFacts : projectFacts).filter((f) => !isSessionNote(f));
+            const held = (other ? otherFacts.get(other.id)! : target === scope.personal ? personalFacts : projectFacts).filter((f) => !isSessionNote(f) && !isAreaState(f) && !isAreaEdges(f));
             // `replaces` retires only a fact shown, of the same memory, not pinned and not core; a copy is not added twice.
             const plan = planSave(c, target, shown, held);
-            if (plan.add) await api.addFact(target, { text: c.text, type: c.type, tags: ['auto'], importance: c.importance });
+            const tags = [...(c.unconfirmed ? ['auto', 'unconfirmed'] : ['auto']), ...(c.area && target === scope.project ? [roleTag(c.area)] : [])];
+            if (plan.add) await api.addFact(target, { text: c.text, type: c.type, tags, importance: c.importance });
             if (plan.retire) await api.patchFact(target, plan.retire, { status: 'superseded' }).catch(() => undefined);
             if (plan.add) saved.push(c);
           }
@@ -3004,6 +3297,22 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
             noteSaved = true;
             const old = projectFacts.filter((f) => isSessionNote(f) && f.id !== ownNote?.id).sort(newest).slice(SESSION_NOTES_KEPT - 1);
             for (const f of old.slice(0, 3)) await api.deleteFact(scope.project, f.id).catch(() => undefined);
+          }
+          // One state note per area: the new one in, the area's earlier ones retired.
+          for (const [slug, text] of Object.entries(states)) {
+            const old = areaFacts.filter((f) => isAreaState(f, slug));
+            if (old.some((f) => f.text === text)) continue;
+            await api.addFact(area.memory, { text, type: 'context', tags: areaStateTags(slug), importance: 'normal' });
+            for (const f of old) await api.patchFact(area.memory, f.id, { status: 'superseded' }).catch(() => undefined);
+            statesSaved++;
+          }
+          // An area's edges, one fact an edge (a fact of the memory is too short for a list). The list only grows:
+          // the new ones in, nothing kept is reworded or retired (a rewritten list lost edges the next session then missed).
+          for (const [slug, text] of Object.entries(edges)) {
+            const add = edgesToAdd(edgesNow.get(slug) ?? [], edgeItems(text));
+            if (add.length === 0) continue;
+            for (const item of add) await api.addFact(area.memory, { text: item, type: 'gotcha', tags: areaEdgesTags(slug), importance: 'high' });
+            edgesSaved++;
           }
         },
         45_000,
@@ -3037,11 +3346,13 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
         turns: built.used.length,
         ...(saved.length > 0 ? { personal, project: saved.length - personal - elsewhere, related: elsewhere } : {}),
         ...(noteSaved ? { sessions: 1 } : {}),
+        ...(statesSaved > 0 ? { areas: statesSaved } : {}),
+        ...(edgesSaved > 0 ? { edges: edgesSaved } : {}),
         ...(scope.project ? { memory: scope.project } : {}),
         ms: Date.now() - started,
       },
     });
-    const shown = saved.map((c) => `- [${c.project ?? c.scope}/${c.type}] ${c.text}`).join('\n');
+    const shown = saved.map((c) => `- [${c.project ?? c.scope}/${c.type}${c.unconfirmed ? ', unconfirmed' : ''}] ${c.text}`).join('\n');
     const noteLine = noteSaved && note ? L(`\nЗаметка о чате: ${note}`, `\nChat note: ${note}`) : '';
     return {
       text:
@@ -3463,6 +3774,43 @@ async function corpCommand($: EngineInterface, arg: string): Promise<string> {
     : `${state()} ${L('Инструменты вернутся со следующего хода, инструкции с новым чатом или сжатием.', 'The tools come back at the next turn, the instructions with a new chat or a compaction.')}${held}`;
 }
 
+/**
+ * `/jevg critic on|off`: the critic (lib/critic.ts) in this chat, or not. Off clears a pending
+ * critique (its gate goes with it). Belongs to the chat, kept like `/jevg corp`; the settings'
+ * `critic.enabled` is not touched. `/jevg critic` shows the state and whether a critique is pending.
+ */
+async function criticCommand($: EngineInterface, arg: string): Promise<string> {
+  await loadConfig($, false);
+  await restoreCritic($);
+  const state = (): string => {
+    if (S.chat.criticOff) return L('Критик в этом чате: ВЫКЛЮЧЕН. Включить: /jevg critic on.', 'The critic in this chat: OFF. Back: /jevg critic on.');
+    const pending = S.critic.pending
+      ? L(` Ждёт решения владельца (${WHY_LABEL[S.critic.why].ru}); работа держится, «без критика» пропускает.`, ` Waiting for the owner's decision (${WHY_LABEL[S.critic.why].en}); work is held, "no critic" skips it.`)
+      : L(' Сейчас ничего не ждёт.', ' Nothing pending.');
+    return L(
+      `Критик в этом чате: включён${S.cfg.critic.enabled ? '' : ' (но выключен настройкой critic.enabled)'}.${pending} Выключить: /jevg critic off.`,
+      `The critic in this chat: on${S.cfg.critic.enabled ? '' : ' (but off in the setting critic.enabled)'}.${pending} Switch off: /jevg critic off.`,
+    );
+  };
+  const ask = parseCriticArg(arg);
+  if (ask === undefined) return `${state()}\nUsage: /jevg critic on|off`;
+  if (ask === 'show') return state();
+  if (ask === 'off') {
+    S.chat = { ...S.chat, criticOff: true };
+    if (S.critic.pending) {
+      releaseCritic(S.critic, false);
+      await saveCritic($);
+    }
+  } else {
+    const { criticOff: _was, ...rest } = S.chat;
+    S.chat = rest;
+  }
+  await saveChat($);
+  await ledger($, { kind: 'chat', text: `/jevg critic ${ask}`, reasons: [`critic ${ask}`] });
+  const held = active() ? '' : L(' Мод выключен в этом чате: сработает после /jevg chat on.', ' The mod is off in this chat: it applies after /jevg chat on.');
+  return `${state()} ${L('Со следующего сообщения.', 'From the next message.')}${held}`;
+}
+
 async function statusReport($: EngineInterface): Promise<string> {
   const budget = await pressureNow($);
   const cfg = S.cfg;
@@ -3473,6 +3821,8 @@ async function statusReport($: EngineInterface): Promise<string> {
       ? [L('Fable выключен в этом чате (/jevg chat auto — как в настройках)', 'Fable is off in this chat (/jevg chat auto follows the settings)')]
       : []),
     ...(S.chat.corpOff ? [L('Corpags выключен в этом чате (/jevg corp on)', 'Corpags is off in this chat (/jevg corp on)')] : []),
+    ...(S.chat.criticOff ? [L('Критик выключен в этом чате (/jevg critic on)', 'The critic is off in this chat (/jevg critic on)')] : []),
+    ...(S.critic.pending && criticOn() ? [L('Критик: ждёт решения владельца, работа держится (/jevg critic)', "Critic: waiting for the owner's decision, work is held (/jevg critic)")] : []),
     ...(cfg.fable.enabled
       ? [
           L(
@@ -3493,8 +3843,8 @@ async function statusReport($: EngineInterface): Promise<string> {
     `${registryLine()} (/jevg agents)`,
     `data: ${S.data}`,
     L(
-      'commands: /jevg status | on | off | chat on|off|fable[:effort]|fable:call|default|auto | idle on|off | corp [on|off] | memory [on|off|save|test] | ui | reload | fresh [--brief|--nobrief] [фокус] | getctx [--brief|--nobrief] [фокус] | ctx [list|<id>]',
-      'commands: /jevg status | on | off | chat on|off|fable[:effort]|fable:call|default|auto | idle on|off | corp [on|off] | memory [on|off|save|test] | ui | reload | fresh [--brief|--nobrief] [focus] | getctx [--brief|--nobrief] [focus] | ctx [list|<id>]',
+      'commands: /jevg status | on | off | chat on|off|fable[:effort]|fable:call|default|auto | idle on|off | corp [on|off] | critic [on|off] | memory [on|off|save|test] | ui | reload | fresh [--brief|--nobrief] [фокус] | getctx [--brief|--nobrief] [фокус] | ctx [list|<id>]',
+      'commands: /jevg status | on | off | chat on|off|fable[:effort]|fable:call|default|auto | idle on|off | corp [on|off] | critic [on|off] | memory [on|off|save|test] | ui | reload | fresh [--brief|--nobrief] [focus] | getctx [--brief|--nobrief] [focus] | ctx [list|<id>]',
     ),
   ];
   return lines.join('\n');
@@ -3526,6 +3876,8 @@ async function bindSession($: EngineInterface, starting: boolean): Promise<void>
     await restoreRoute($);
     await restoreChat($);
     await restoreRequest($);
+    await restoreCorp($);
+    await restoreCritic($);
     await applyAutoWindow($, false);
     await loadRegistry($);
     await registerAll($);
@@ -3539,12 +3891,12 @@ async function bindSession($: EngineInterface, starting: boolean): Promise<void>
     await $.command.register({
       name: 'jevg',
       description: L(
-        'jev-governor: status, on, off, chat on|off (this chat only), chat fable[:effort]|fable:call|default|auto (Fable in this chat: everything, on call, none), idle on|off (compact after a pause in this chat), corp on|off (Corpags in this chat), agents [merge], ui, reload; fresh — продолжить в этом окне с чистым чатом и капсулой; getctx — капсула для нового чата, ctx — подключить её',
-        'jev-governor: status, on, off, chat on|off (this chat only), chat fable[:effort]|fable:call|default|auto (Fable in this chat: everything, on call, none), idle on|off (compact after a pause in this chat), corp on|off (Corpags in this chat), agents [merge], ui, reload; fresh — continue in this window with a clean chat and a capsule; getctx — a capsule for a new chat; ctx — attach it',
+        'jev-governor: status, on, off, chat on|off (this chat only), chat fable[:effort]|fable:call|default|auto (Fable in this chat: everything, on call, none), idle on|off (compact after a pause in this chat), corp on|off (Corpags in this chat), critic on|off (the critic in this chat), agents [merge], ui, reload; fresh — продолжить в этом окне с чистым чатом и капсулой; getctx — капсула для нового чата, ctx — подключить её',
+        'jev-governor: status, on, off, chat on|off (this chat only), chat fable[:effort]|fable:call|default|auto (Fable in this chat: everything, on call, none), idle on|off (compact after a pause in this chat), corp on|off (Corpags in this chat), critic on|off (the critic in this chat), agents [merge], ui, reload; fresh — continue in this window with a clean chat and a capsule; getctx — a capsule for a new chat; ctx — attach it',
       ),
       argumentHint: L(
-        '[status|on|off|chat on|off|fable[:effort]|fable:call|default|auto|idle on|off|corp [on|off]|agents [merge]|ui|reload|fresh [фокус]|getctx [фокус]|ctx [list|id]]',
-        '[status|on|off|chat on|off|fable[:effort]|fable:call|default|auto|idle on|off|corp [on|off]|agents [merge]|ui|reload|fresh [focus]|getctx [focus]|ctx [list|id]]',
+        '[status|on|off|chat on|off|fable[:effort]|fable:call|default|auto|idle on|off|corp [on|off]|critic [on|off]|agents [merge]|ui|reload|fresh [фокус]|getctx [фокус]|ctx [list|id]]',
+        '[status|on|off|chat on|off|fable[:effort]|fable:call|default|auto|idle on|off|corp [on|off]|critic [on|off]|agents [merge]|ui|reload|fresh [focus]|getctx [focus]|ctx [list|id]]',
       ),
     });
     $.clock.every(8000, () => {
@@ -3579,6 +3931,8 @@ async function rebindConversation($: EngineInterface): Promise<void> {
   await restoreRoute($);
   await restoreChat($);
   await restoreRequest($);
+  await restoreCorp($);
+  await restoreCritic($);
   await applyAutoWindow($, false);
 }
 
@@ -3600,7 +3954,11 @@ function resetConversation(): void {
   S.agentCalls.clear();
   S.agentsLive.clear();
   S.mainTurns = 0;
+  S.corp = newCorpMemory();
+  S.critic = newCriticState();
   S.hintTurn = -Infinity;
+  S.checkpoint = newCheckpoint(Date.now());
+  S.ownerRules = newOwnerRules();
   S.checks.clear();
   S.advisedAt = 0;
   S.nudgedTurn = -Infinity;
@@ -3992,6 +4350,8 @@ const loopStates = new Map<string, LoopState>();
 
 /** Claim check: per loop (`main` or a subagent's id), when it last edited and last ran a check. */
 const claimTracks = new Map<string, ClaimTrack>();
+/** Discipline guards (lib/discipline.ts): the owner's requirements, and the check runs still going per loop. */
+const discipline = newDiscipline();
 /** Hard budget: subagents already refused once (the ledger says it once). */
 const hardStopped = new Set<string>();
 /** Model ladder: failing cases per coder for the module in hand, and the coder now on it. */
@@ -4004,8 +4364,8 @@ function hardStopNote(calls: number): string {
   return `Hard budget reached: ${calls} tool calls in this subagent. Make no more tool calls. Answer now with what is done (with its evidence), what is left, and the exact next step, so the lead can hand the rest on.`;
 }
 
-/** Claim check, after a tool result: what the call tells about edits and check runs of its loop. */
-function noteClaimCall(tool: string, input: Record<string, unknown>, output: string): void {
+/** Claim check, after a tool result: what the call tells about edits, check runs, probes and looks of its loop. */
+function noteClaimCall(tool: string, input: Record<string, unknown>, output: string, failed: boolean): void {
   if (!S.cfg.claimCheck.enabled) return;
   const id = typeof input.agentId === 'string' ? input.agentId : 'main';
   let track = claimTracks.get(id);
@@ -4014,7 +4374,7 @@ function noteClaimCall(tool: string, input: Record<string, unknown>, output: str
     claimTracks.set(id, track);
     if (claimTracks.size > 200) claimTracks.delete(claimTracks.keys().next().value as string);
   }
-  noteToolCall(track, tool, input, output);
+  noteToolCall(track, tool, input, output, failed);
 }
 
 /**
@@ -4261,6 +4621,7 @@ export const register: Register = (on) => {
     const result = await next(e);
     if (e.reason === 'clear' || e.reason === 'resume') {
       S.sessionEnded = true;
+      resetDiscipline(discipline);
       // The idle compaction was for the conversation that just ended.
       S.idleTimer?.cancel();
       S.idleTimer = undefined;
@@ -4287,6 +4648,7 @@ export const register: Register = (on) => {
     }
     if (sub === 'chat' || sub === 'idle') return { text: await chatCommand($, sub, raw.slice(sub.length).trim().toLowerCase()) };
     if (sub === 'corp') return { text: await corpCommand($, raw.slice(sub.length).trim()) };
+    if (sub === 'critic') return { text: await criticCommand($, raw.slice(sub.length).trim()) };
     if (sub === 'memory') return { text: await memoryCommand($, raw.slice(sub.length).trim().toLowerCase()) };
     if (sub === 'agents') return { text: await agentsCommand($, raw.slice(sub.length).trim().toLowerCase()) };
     if (arg === 'ui') return { text: await startUi($) };
@@ -4317,12 +4679,18 @@ export const register: Register = (on) => {
     if (brief) S.handoff!.turnId = e.turnId;
     await loadConfig($, false);
     await refreshCwd($);
+    const owner = S.promptOrigin === undefined || ['composer', 'bridge', 'sdk'].includes(S.promptOrigin);
+    // The owner's task turn: its explicit requirements are listed for the checklist (lib/discipline.ts).
+    if (owner && !brief && active()) {
+      const listed = onOwnerMessage(discipline, S.cfg.discipline, e.text, S.route.ownerSeen === true, S.cfg);
+      if (listed) await ledger($, { kind: 'parallel-note', scope: 'main', text: listed });
+    }
     // The handoff brief runs on the chat's own model (turn.step): nothing to ask Jev.
     if (!active() || !jevKey() || brief) {
       S.turn = undefined;
       return next(e);
     }
-    const decision = decideMainTurn($, e.text).catch(async (error) => {
+    const decision = decideMainTurn($, e.text, owner).catch(async (error) => {
       await ledger($, { kind: 'error', error: `decide: ${errorText(error)}` });
       return undefined;
     });
@@ -4711,6 +5079,16 @@ export const register: Register = (on) => {
       const nudge = await advisorNudge($, tool, e as unknown as Record<string, unknown>, result);
       if (nudge) result = { ...result, context: [...(result.context ?? []), nudge] };
     }
+    // Long-run checkpoint: no word from the owner for an hour or twenty subagent launches, then every few hours.
+    if (result.deny === undefined && e.agentId === undefined && active() && !shadow()) {
+      const now = Date.now();
+      const note = takeCheckpoint(S.checkpoint, now, S.cfg.checkpoint);
+      if (note) {
+        const why = ownerAway(S.checkpoint, now, S.cfg.checkpoint) ? 'owner away' : 'no owner message for the interval';
+        await ledger($, { kind: 'parallel-note', scope: 'main', text: `checkpoint: ${S.checkpoint.notes} (${why})` });
+        result = { ...result, context: [...(result.context ?? []), note] };
+      }
+    }
     // Parallel work: a subagent grown past `agents.splitAt`, or the main chat building alone.
     if (result.deny === undefined && active() && !shadow()) {
       const note = await parallelNote($, tool, e as unknown as Record<string, unknown>);
@@ -4749,15 +5127,46 @@ export const register: Register = (on) => {
     if (result.deny === undefined && active()) {
       const input = e as unknown as Record<string, unknown>;
       const output = textOf(result.result);
-      noteClaimCall(tool, input, output);
+      noteClaimCall(tool, input, output, result.isError === true);
+      // Discipline: a commit with a check run pending or edits not yet checked against the owner's requirements.
+      const loop = typeof input.agentId === 'string' ? input.agentId : 'main';
+      const guard = afterCall(discipline, S.cfg.discipline, loop, { tool, input, output, failed: result.isError === true });
+      if (loop === 'main' && workEvent(tool, input, output, result.isError === true) === 'commit') noteCommitForMemory($);
+      for (const text of guard.log) await ledger($, { kind: 'parallel-note', scope: loop === 'main' ? 'main' : 'subagent', agentId: loop === 'main' ? undefined : loop, text, applied: !shadow() });
+      if (!shadow() && guard.notes.length > 0) result = { ...result, context: [...(result.context ?? []), ...guard.notes] };
       if (!shadow()) {
         const note = await ladderCallNote($, tool, input, output);
         if (note) result = { ...result, context: [...(result.context ?? []), note] };
       }
     }
+    // The critic's gate: the critic subagent ran, then the owner's poll answer is his decision.
+    if (result.deny === undefined && e.agentId === undefined && S.critic.pending && criticOn()) {
+      const input = e as unknown as Record<string, unknown>;
+      const output = tool === 'AskUserQuestion' ? pollAnswer(result.result) || (typeof result.text === 'string' && !result.result ? result.text : '') : '';
+      const changed = afterGateCall(S.critic, tool, input, output, result.isError === true);
+      if (changed) {
+        await saveCritic($);
+        await ledger($, { kind: 'critic', scope: 'main', applied: true, text: tool, critic: { for: 'call', event: changed, why: changed === 'released' ? 'poll' : S.critic.why } });
+      }
+    }
     // Above `agents.warnAt` the call goes through, and the model reads the owner's rule after its result.
     if (enforced && capped?.verdict.action === 'warn' && result.deny === undefined) return { ...result, context: [...(result.context ?? []), capped.verdict.note] };
     return result;
+  });
+
+  // Discipline: the main chat's Stop is held once for a check run still going, once for the requirement checklist.
+  on('classic.Stop', async ($, e, next) => {
+    await ensureInit($);
+    const result = await next(e);
+    if (!active() || e.agent_id !== undefined) return result;
+    const hold = onStop(discipline, S.cfg.discipline, {
+      background: e.background_tasks,
+      crons: e.session_crons?.length,
+    });
+    if (!hold) return result;
+    await ledger($, { kind: 'parallel-note', scope: 'main', text: hold.log, applied: !shadow() });
+    if (shadow()) return result;
+    return { ...result, block: result.block ? `${result.block}\n${hold.reason}` : hold.reason };
   });
 
   on('agent.offer', ($, e, next) => {
@@ -4772,9 +5181,12 @@ export const register: Register = (on) => {
     await ensureInit($);
     // The Corpags request the agent is spawned under: its usage counts for it even after the next consult.
     const req = currentRequest(S.requests, S.session);
+    // The owner's own constraints go after the prompt of a subagent the main chat starts (not a fork, which has them in its context).
+    const rules = !e.fork && e.parentAgentId === undefined && active() && !shadow() && !('workflow' in e && e.workflow);
+    noteSpawn(S.checkpoint);
     // Every way out of this hook starts the agent through here: the limit counts it from then on.
     const next = async (input: typeof e): Promise<Awaited<ReturnType<typeof nextSpawn>>> => {
-      const started = await nextSpawn(input);
+      const started = await nextSpawn(rules ? { ...input, prompt: withOwnerRules(input.prompt, S.ownerRules, S.cfg.ownerRules, Date.now()) } : input);
       rememberAgent(S.requests, started.agentId, req);
       agentStarted(e.tool_use_id, e, started);
       return started;
@@ -5048,7 +5460,7 @@ export const register: Register = (on) => {
     // Claim check: an answer saying the checks pass, with an edit after the last good check run.
     if (S.cfg.claimCheck.enabled && e.reason === 'answer' && !shadow()) {
       const track = claimTracks.get(e.agentId ?? 'main');
-      const note = track ? claimNote(track, e.answer) : undefined;
+      const note = track ? claimNote(track, e.answer, S.cfg.claimVerify.enabled) : undefined;
       if (note) {
         await ledger($, { kind: 'parallel-note', scope: e.agentId ? 'subagent' : 'main', agentId: e.agentId, text: `claim: ${clip(note, 160)}` });
         // A subagent's answer carries it to its lead; under a main answer it is shown to the owner.
@@ -5069,7 +5481,15 @@ export const register: Register = (on) => {
         continue;
       }
       const text = resultText(block);
-      const trimmed = text === undefined ? undefined : await trimResult($, block.tool_use_id, text, block.is_error === true).catch(() => undefined);
+      let trimmed = text === undefined ? undefined : await trimResult($, block.tool_use_id, text, block.is_error === true).catch(() => undefined);
+      // A trim longer than what would have entered without it (a saved output brought back whole) is not applied.
+      if (trimmed?.entry.applied && text !== undefined && trimmed.text.length > text.length) {
+        trimmed = { text, entry: { ...trimmed.entry, applied: false, trim: { ...trimmed.entry.trim!, skipped: 'longer than what it replaced' } } };
+      }
+      // Still past `trim.outputCapChars`: head and tail with a note. A trim that stayed unapplied keeps its own row.
+      const capped = text === undefined ? undefined : await capResult($, block.tool_use_id, text, trimmed).catch(() => undefined);
+      if (capped && trimmed && !trimmed.entry.applied) await ledger($, trimmed.entry);
+      trimmed = capped ?? trimmed;
       if (trimmed) await ledger($, trimmed.entry);
       if (trimmed && trimmed.entry.applied) {
         changed = true;
@@ -5092,6 +5512,11 @@ export const register: Register = (on) => {
     // For the journal: turn.start, which comes next, is not told where its prompt came from.
     S.promptOrigin = kind;
     const typed = kind === undefined || kind === 'composer' || kind === 'bridge' || kind === 'sdk';
+    // The owner wrote: the checkpoint's interval starts over, and his constraints are kept for subagents.
+    if (typed && e.text.trim() && !e.text.includes(BRIEF_MARKER)) {
+      noteOwnerMessage(S.checkpoint, Date.now(), e.text);
+      addRules(S.ownerRules, e.text, Date.now());
+    }
     if ((S.handoff?.fresh || S.clearing || S.autoFreshing) && typed && !e.text.includes(BRIEF_MARKER) && e.text.trim()) {
       S.held.push(e.text);
       return {
@@ -5115,7 +5540,16 @@ export const register: Register = (on) => {
     // a task handed to this session (another session's hand-off or message, a scheduled prompt, a
     // channel). Not a notification, an observer's report or a plugin's prompt.
     const tasked = typed || kind === 'coordinator' || kind === 'peer' || kind === 'scheduled-trigger' || kind === 'channel' || kind === 'slack-ping';
-    const recall = async (x: typeof e) => (tasked ? capInjected($, x, await withRecall($, x, kind)) : x);
+    // Later in the chat a new task of the owner goes to the corporations again (withLaterCorp).
+    const recall = async (x: typeof e) => {
+      if (!tasked) return x;
+      S.corpTried = undefined;
+      // The critic (lib/critic.ts) is decided beside the recall and goes after the cap: it is never cut.
+      const critic = typed ? criticTurn($, x.text) : undefined;
+      const out = await capInjected($, x, await withLaterCorp($, await withRecall($, x, kind), kind, typed));
+      const block = await critic;
+      return block ? { ...out, context: [...(out.context ?? []), block] } : out;
+    };
     if (!S.cfg.enabled || !S.cfg.handoff.enabled || !S.data || e.text.includes(BRIEF_MARKER)) return next(await recall(e));
     const ref = CTX_REF.exec(e.text)?.[1];
     const id = ref ?? S.attachNext;
@@ -5164,6 +5598,15 @@ export const register: Register = (on) => {
     if (corpOff() && isRecipesTool(tool) && reachesCorpThroughRecipes(tool, args, await mcpRecipeReaches($))) {
       return { decision: 'deny', reason: CORP_OFF_NOTE };
     }
+    // The critic's gate: while a critique waits for the owner, the main chat's plans, edits and work agents wait too.
+    if (e.agentId === undefined && S.critic.pending && S.cfg.critic.gate && criticOn() && gateDenies(tool, args)) {
+      if (!S.critic.denyLogged) {
+        S.critic.denyLogged = true;
+        await saveCritic($);
+        await ledger($, { kind: 'critic', scope: 'main', applied: true, text: tool, critic: { for: 'call', event: 'denied', why: S.critic.why, detail: tool } });
+      }
+      return { decision: 'deny', reason: GATE_REASON };
+    }
     // The memory server's tools as the model calls them. A chat where the mod is off is left alone.
     if (isMemoryTool(tool, S.cfg.memory.server) && active()) {
       const m = S.cfg.memory;
@@ -5199,6 +5642,10 @@ export const register: Register = (on) => {
     const markFree = (): void => {
       if (e.agentId === undefined && e.trigger !== 'precompute') S.route.freeSwitch = true;
     };
+    // The brief and notes given earlier may be gone from the compacted context: a next consult names none of them.
+    if (e.agentId === undefined && e.trigger !== 'precompute') forgetGiven(S.corp);
+    // What the history about to be replaced decided is read now (area cards on), in the background.
+    if (e.agentId === undefined && e.trigger !== 'precompute' && autoSaveOn() && areaCardsOn() && Date.now() >= S.memory.saveFailUntil) void saveFromDialog($, 'compact');
     const k = S.cfg.compaction;
     const key = jevKey();
     if (!active() || !k.enabled || !key || shadow()) {
@@ -5222,7 +5669,9 @@ export const register: Register = (on) => {
     };
     let fallback = '';
     try {
-      const { result, messages: pruned0 } = await runCompaction(e.messages, asker, {
+      // A message the owner typed mid-turn rides beside a tool result, outside `text`: carried into it.
+      const carry = carryQueued(e.messages, e.agentId === undefined ? await queuedOwner($) : []);
+      const { result, messages: pruned0 } = await runCompaction(carry.messages, asker, {
         keepThreshold: k.keepThreshold,
         preserveRecentMessages: k.preserveRecentMessages,
         truncateHeadChars: k.truncateHeadChars,
@@ -5265,13 +5714,15 @@ export const register: Register = (on) => {
         reason,
         ...(result.stats.restored ? { restored: result.stats.restored } : {}),
         ...(folded && folded.candidates > 0 ? { folded } : {}),
+        ...ownerStats(result.decisions, carry.carried),
         ...(e.agentId === undefined && S.compactVia ? { via: S.compactVia } : {}),
         trigger: e.trigger,
       };
       const minimum =
         reason === 'return' ? k.onReturnMinReduction : reason === 'threshold' ? k.thresholdMinReduction : k.minReductionRatio;
       if (ratio >= minimum) {
-        let kept: readonly Message[] = messages;
+        // A carried message the compaction left as it was is the engine's own again (attachment and all).
+        let kept: readonly Message[] = carry.restore(messages);
         let archived = 0;
         const pruned = prunedOf(e.messages, result.decisions);
         const installed = e.agentId === undefined;
@@ -5281,7 +5732,7 @@ export const register: Register = (on) => {
         }
         if (k.archive) {
           try {
-            ({ messages: kept, archived } = await archivePruned($, e.messages, messages, pruned, e.agentId));
+            ({ messages: kept, archived } = await archivePruned($, e.messages, kept, pruned, e.agentId));
           } catch (error) {
             await ledger($, { kind: 'error', error: `archive: ${errorText(error)}` });
           }

@@ -247,3 +247,25 @@ describe('helpers', () => {
     expect(prompt).toContain('UI');
   });
 });
+
+describe('edits made through the shell', () => {
+  it('a turn that writes files with python, sed -i or a redirect has them in `edited`; a read does not', () => {
+    const py = "python3 - <<'EOF'\np='services/corp/src/portability/allow.rs'\ns=open(p).read()\nopen(p,'w').write(s)\nEOF";
+    const s = buildSkeleton(
+      [
+        user('перенеси карточки в бандлы'),
+        assistant('', [
+          { tool_use_id: 'b1', tool: 'Bash', input: { command: py } },
+          { tool_use_id: 'b2', tool: 'Bash', input: { command: "cd /p/app && sed -i '' 's/a/b/' src/copy.rs && cat > docs/notes.md <<'E'\nx\nE" } },
+          { tool_use_id: 'b3', tool: 'Bash', input: { command: 'grep -n fn services/corp/src/routes.rs | head -3 > /dev/null' } },
+          { tool_use_id: 'b4', tool: 'Bash', input: { command: "python3 -c \"open('src/failed.rs','w').write('x')\"" } },
+        ]),
+        results({ tool_use_id: 'b1', text: '' }, { tool_use_id: 'b2', text: '' }, { tool_use_id: 'b3', text: '' }, { tool_use_id: 'b4', text: 'boom', isError: true }),
+        assistant('Готово.'),
+      ],
+      '/p/app',
+    );
+    expect(s.turns[0]!.edited).toEqual(['services/corp/src/portability/allow.rs', 'src/copy.rs', 'docs/notes.md']);
+  });
+});
+

@@ -5,9 +5,12 @@
 // through `$` stays in register.ts (see docs/ARCHITECTURE.md).
 
 import { callLabel, prunedCalls, rerunKey, type PrunedCall } from '../lib/archive.ts';
+import type { Areas } from '../lib/area.ts';
 import type { BriefSignals, BriefVerdict, RoleChange } from '../lib/brief.ts';
 import type { Pressure } from '../lib/budget.ts';
 import type { CheckTrack } from '../lib/advisor.ts';
+import { newCheckpoint } from '../lib/checkpoint.ts';
+import { newOwnerRules } from '../lib/ownerrules.ts';
 import type { CapsuleMeta } from '../lib/capsule.ts';
 import { collectToolCalls } from '../lib/compaction/state.ts';
 import type { CallDecision, Message } from '../lib/compaction/types.ts';
@@ -19,6 +22,9 @@ import { displayModel } from '../lib/providers.ts';
 import { DEFAULT_TURN, type Decision, type EffortCap, type Signals, type TurnProfile } from '../lib/router.ts';
 import type { McpCatalog } from '../lib/mcp.ts';
 import type { ReadMark } from '../lib/readmark.ts';
+import type { TaskHold } from '../lib/taskturn.ts';
+import { newCorpMemory } from '../lib/corpturn.ts';
+import { newCriticState } from '../lib/critic.ts';
 import { freshRequests } from '../lib/request.ts';
 import type { ToolUse } from '../lib/tools.ts';
 import type { AgentRecord, ChatExecutors, ChatFable, Effort, Executors, GovernorConfig, LedgerEntry, SkillRecord, Tier } from '../lib/types.ts';
@@ -42,6 +48,10 @@ export type Route = {
   lastBaseEffort?: string;
   /** Main turns run since the main model last changed tier (absent: none seen yet). */
   turnsOnModel?: number;
+  /** The task in progress (lib/taskturn.ts): the main chat is not moved down while it holds. */
+  task?: TaskHold;
+  /** The owner has written in this session (the next owner message is not the first). */
+  ownerSeen?: boolean;
 };
 
 export type Rate = { fiveHour?: number; sevenDay?: number; /** Any other window the engine reports, by its name: percent used. */ other?: Record<string, number> };
@@ -234,6 +244,10 @@ export const S = {
   /** Main turns so far, and the one that last showed the new-topic hint. */
   mainTurns: 0,
   hintTurn: -Infinity,
+  /** Long-run checkpoint: time and subagent launches since the owner last wrote, and the notes given. */
+  checkpoint: newCheckpoint(Date.now()),
+  /** The owner's constraint sentences of this conversation, oldest first (lib/ownerrules.ts). */
+  ownerRules: newOwnerRules(),
   /** The binding to the session in flight (session.start, or the first hook after a hot reload). */
   initializing: undefined as Promise<void> | undefined,
   /** Jev requests that failed in a row (`jev ✕` in the status line from JEV_FAILS_SHOWN). */
@@ -249,6 +263,14 @@ export const S = {
    * /clear still counts for its request.
    */
   requests: freshRequests(),
+  /** What the corporations gave this chat and when they were last asked (lib/corpturn.ts; stored as `corp-state:<session>`). */
+  corp: newCorpMemory(),
+  /** The prompt text the first-task path of `withCorp` already handled this turn (so the later-task path does not ask twice). */
+  corpTried: undefined as string | undefined,
+  /** The critic in this chat (lib/critic.ts; stored as `critic-state:<session>`): whether its gate holds. */
+  critic: newCriticState(),
+  /** The Corpags areas of this session's folder (lib/area.ts), cached `AREAS_TTL_MS` per session and folder; `value` undefined: none or no answer. */
+  areas: undefined as { at: number; key: string; value: Areas | undefined } | undefined,
   /** The conversation ended (`/clear`, a resume) and the process goes on under another session id. */
   sessionEnded: false,
   /**
@@ -324,7 +346,7 @@ export function basename(path: string): string {
 }
 
 /** Whether the mod works in this chat: enabled in the config and not switched off for the chat (`/jevg chat off`). */
-export type ChatState = { off: boolean; idle: boolean; fable?: ChatFable; executors?: ChatExecutors; corpOff?: true };
+export type ChatState = { off: boolean; idle: boolean; fable?: ChatFable; executors?: ChatExecutors; corpOff?: true; criticOff?: true };
 
 /** The memories a session works with: the person's, and the project's when its folder has one. */
 export type MemoryScope = { personal: string; root: string; project?: string; source?: 'file' | 'remote' | 'local' };
@@ -359,6 +381,11 @@ export function corpOff(): boolean {
   // A benchmark's control arm hides Corpags with the mod off too (`bench.hideServers`).
   if (S.cfg.bench.hideServers.some((server) => isCorpServer(server))) return true;
   return active() && S.chat.corpOff === true;
+}
+
+/** The critic works in this chat: the mod active and not in shadow, `critic.enabled`, not `/jevg critic off`. */
+export function criticOn(): boolean {
+  return active() && !shadow() && S.cfg.critic.enabled && S.chat.criticOff !== true;
 }
 
 /** Compaction after a pause: the setting, or switched on for this chat (`/jevg idle on`). */

@@ -10,7 +10,10 @@
 // and the full output is saved to a file the header points at, so anything
 // omitted is one Read away. Repetitive progress lines (Compiling…, test … ok)
 // are collapsed into counts rather than dropped silently. Pure: no engine
-// interface, no I/O.
+// interface, no I/O. A kept line longer than MAX_LINE_CHARS keeps its head
+// and tail (one line of JSON can be megabytes).
+
+import { capLine } from './outputcap.ts';
 
 export type TrimSettings = {
   /** Runner output (tests, builds, installs) shorter than this stays whole. */
@@ -454,7 +457,7 @@ export function renderTrim(
           if (blank) return;
           blank = true;
         } else blank = false;
-        out.push(line);
+        out.push(capLine(line));
       } else if (line.trim() !== '') {
         const kind = plan.similar?.[i] ? 'similar' : (noiseKind(line) ?? 'other');
         gap.set(kind, (gap.get(kind) ?? 0) + 1);

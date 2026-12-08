@@ -202,6 +202,17 @@ Jev judged not new gets a `hint` line with its `new_topic`.
   (`cat`, `git diff`…) keep the Claude Code preview. The `hugeChars` threshold
   was not changed: it is needed for outputs of other tools (MCP,
   WebFetch).
+
+  Fixed 2026-12-06 (ledger 2026-12-03T18:02:22, session 5af8cd8f): a runner
+  command (`cargo metadata …; cargo check …`) printed six lines, one of them
+  1.6 MB of JSON. The digest kept whole lines, and the saved-file path skipped
+  the "worth trimming" check, so the 2,238-char preview was replaced by
+  1,632,231 chars (810k tokens, then a compaction) and logged as applied with
+  a negative saving. Now: a kept line is cut to 2,000 chars; a trim longer than
+  what it replaces is not applied (logged `skipped`); and any tool result
+  (except Read) still over `trim.outputCapChars` (60,000; 0 = off) keeps its
+  head and tail with `[cut N chars: rerun with a filter]`, the full output
+  saved to `outputs/` (ledger `trim.kind: cap`, `trim.cut`).
 - **Microcompact on idle** (per search results: since 2.1.284 old tool results
   are replaced with links after ~65 minutes of idle). Not verified:
   needs a large chat left for 70+ minutes and a comparison of the transcript before and

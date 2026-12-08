@@ -10,6 +10,7 @@
 import { callLabel } from './archive.ts';
 import { estimateTokens } from './compaction/state.ts';
 import type { JevQuestions } from './jev.ts';
+import { shellEditPaths } from './shelledit.ts';
 import { detectOutcome } from './trim.ts';
 
 export type CapsuleMessage = {
@@ -137,6 +138,14 @@ export function buildSkeleton(messages: readonly CapsuleMessage[], cwd = ''): Sk
       const result = tool.tool_use_id ? results.get(tool.tool_use_id) : undefined;
       const isError = tool.isError ?? result?.isError ?? false;
       if (isError) current.errors++;
+      // Edits made through the shell (an agent in bypass mode writes files with python, sed or a redirect):
+      // the turn changed these files too, though the capsule's own file list keeps to the edit tools.
+      if (tool.tool === 'Bash' && !isError && typeof tool.input.command === 'string') {
+        for (const found of shellEditPaths(tool.input.command)) {
+          const path = relative(found);
+          if (!current.edited.includes(path)) current.edited.push(path);
+        }
+      }
       if (EDIT_TOOLS.has(tool.tool) && !isError) {
         const found = editedPath(tool.input);
         const path = found === undefined ? undefined : relative(found);

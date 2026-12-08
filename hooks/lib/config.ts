@@ -1,3 +1,4 @@
+import { CARE_WORDS } from './care.ts';
 import { EFFORTS, type ChatFable, type Effort, type GovernorConfig, type PathOverride } from './types.ts';
 
 export const DEFAULT_CONFIG: GovernorConfig = {
@@ -47,6 +48,16 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     minEffort: 'medium',
     maxEffort: 'max',
     defaultEffort: 'medium',
+    baseEffort: 'medium',
+    careCorrectionAt: 0.6,
+    careWords: CARE_WORDS,
+    careMinEffort: 'high',
+    taskTurns: true,
+    taskMinChars: 400,
+    taskMinRequirements: 2,
+    taskMinEffort: 'high',
+    taskHoldTurns: 10,
+    warmUpgradeAt: 0.7,
     fallbackEffort: 'high',
     fallbackReadOnlyStandard: true,
     effortConfidenceAt: 0.5,
@@ -142,6 +153,8 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     jevKeepAt: 0.35,
     keepDays: 7,
     maxStorageMb: 200,
+    // 2026-12-03: one 1.6 MB Bash result entered a chat (810k tokens, then a compaction).
+    outputCapChars: 60_000,
   },
   projects: {
     enabled: true,
@@ -171,6 +184,7 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     autoSaveKeepAt: 0.6,
     autoSaveCheckModel: 'claude-haiku-5-5',
     sessionNotes: true,
+    areaCards: true,
     maxPersonal: 6,
     related: true,
     relatedMax: 2,
@@ -214,10 +228,15 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     mcpRecipes: '~/Documents/mcp-recipes/servers/catalog.json',
   },
   ui: { port: 4777, language: 'auto', showStatus: true, nodePath: 'node', terminal: 'Terminal' },
-  corp: { enabled: false, url: 'http://127.0.0.1:8784', depth: 'light', timeoutMs: 20_000, maxChars: 12_000, spend: true },
+  corp: { enabled: false, url: 'http://127.0.0.1:8784', depth: 'light', timeoutMs: 20_000, maxChars: 12_000, laterTasks: true, gapMinutes: 120, minTurns: 6, maxPerSession: 8, spend: true },
   codex: { enabled: false },
   contractors: { pipeline: false, executors: 'providers', noteAtEdits: 3, ladder: false, recheckAfterCoders: 2 },
   claimCheck: { enabled: true },
+  claimVerify: { enabled: true },
+  discipline: { requirements: true, pendingRun: true },
+  critic: { enabled: true, at: 0.6, gate: true, model: 'opus' },
+  checkpoint: { enabled: true, afterMinutes: 60, afterSpawns: 20, repeatMinutes: 180, spawnQuietMinutes: 15, awayHours: 12 },
+  ownerRules: { enabled: true, maxLines: 5, maxChars: 600, maxAgeHours: 6, maxMessages: 8 },
   loops: { enabled: true, escalate: true, repeatAt: 3, testsAt: 2, window: 8, cycleAt: 4, cooldown: 5 },
   editLint: { enabled: true, timeoutMs: 15_000, maxLines: 20 },
   inject: { maxChars: 0 },
@@ -304,6 +323,11 @@ export function resolveConfig(raw: unknown): GovernorConfig {
   const codex = isObject(c.codex) ? c.codex : {};
   const ct = isObject(c.contractors) ? c.contractors : {};
   const cc = isObject(c.claimCheck) ? c.claimCheck : {};
+  const cv = isObject(c.claimVerify) ? c.claimVerify : {};
+  const dc = isObject(c.discipline) ? c.discipline : {};
+  const cr = isObject(c.critic) ? c.critic : {};
+  const cp =isObject(c.checkpoint) ? c.checkpoint : {};
+  const orl = isObject(c.ownerRules) ? c.ownerRules : {};
   const corp = isObject(c.corp) ? c.corp : {};
   const lp = isObject(c.loops) ? c.loops : {};
   const el = isObject(c.editLint) ? c.editLint : {};
@@ -367,6 +391,16 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       minEffort,
       maxEffort,
       defaultEffort: effort(r.defaultEffort, d.router.defaultEffort),
+      baseEffort: effort(r.baseEffort, d.router.baseEffort),
+      careCorrectionAt: num(r.careCorrectionAt, d.router.careCorrectionAt, 0, 1),
+      careWords: strings(r.careWords, d.router.careWords),
+      careMinEffort: effort(r.careMinEffort, d.router.careMinEffort),
+      taskTurns: bool(r.taskTurns, d.router.taskTurns),
+      taskMinChars: Math.round(num(r.taskMinChars, d.router.taskMinChars, 50, 100_000)),
+      taskMinRequirements: Math.round(num(r.taskMinRequirements, d.router.taskMinRequirements, 1, 50)),
+      taskMinEffort: effort(r.taskMinEffort, d.router.taskMinEffort),
+      taskHoldTurns: Math.round(num(r.taskHoldTurns, d.router.taskHoldTurns, 0, 200)),
+      warmUpgradeAt: num(r.warmUpgradeAt, d.router.warmUpgradeAt, 0, 1),
       fallbackEffort: effort(r.fallbackEffort, d.router.fallbackEffort),
       fallbackReadOnlyStandard: bool(r.fallbackReadOnlyStandard, d.router.fallbackReadOnlyStandard),
       effortConfidenceAt: num(r.effortConfidenceAt, d.router.effortConfidenceAt, 0, 1),
@@ -461,6 +495,7 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       jevKeepAt: num(t.jevKeepAt, d.trim.jevKeepAt, 0, 1),
       keepDays: num(t.keepDays, d.trim.keepDays, 1, 90),
       maxStorageMb: num(t.maxStorageMb, d.trim.maxStorageMb, 10, 10_000),
+      outputCapChars: t.outputCapChars === 0 ? 0 : num(t.outputCapChars, d.trim.outputCapChars, 10_000, 4_000_000),
     },
     projects: {
       enabled: bool(pr.enabled, d.projects.enabled),
@@ -490,6 +525,7 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       // read as "not chosen". The check is Jev's now, and Haiku 5.5 stands in when Jev is away.
       autoSaveCheckModel: me.autoSaveCheckModel === 'claude-sonnet-5-5' ? d.memory.autoSaveCheckModel : str(me.autoSaveCheckModel, d.memory.autoSaveCheckModel),
       sessionNotes: bool(me.sessionNotes, d.memory.sessionNotes),
+      areaCards: bool(me.areaCards, d.memory.areaCards),
       maxPersonal: Math.round(num(me.maxPersonal, d.memory.maxPersonal, 0, 20)),
       related: bool(me.related, d.memory.related),
       relatedMax: Math.round(num(me.relatedMax, d.memory.relatedMax, 0, 6)),
@@ -532,6 +568,10 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       depth: corp.depth === 'deep' ? 'deep' : 'light',
       timeoutMs: num(corp.timeoutMs, d.corp.timeoutMs, 500, 300_000),
       maxChars: num(corp.maxChars, d.corp.maxChars, 500, 60_000),
+      laterTasks: bool(corp.laterTasks, d.corp.laterTasks),
+      gapMinutes: num(corp.gapMinutes, d.corp.gapMinutes, 1, 100_000),
+      minTurns: Math.round(num(corp.minTurns, d.corp.minTurns, 0, 1_000)),
+      maxPerSession: Math.round(num(corp.maxPerSession, d.corp.maxPerSession, 1, 1_000)),
       spend: bool(corp.spend, d.corp.spend),
     },
     codex: { enabled: bool(codex.enabled, d.codex.enabled) },
@@ -543,6 +583,29 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       recheckAfterCoders: Math.round(num(ct.recheckAfterCoders, d.contractors.recheckAfterCoders, 1, 10)),
     },
     claimCheck: { enabled: bool(cc.enabled, d.claimCheck.enabled) },
+    claimVerify: { enabled: bool(cv.enabled, d.claimVerify.enabled) },
+    discipline: { requirements: bool(dc.requirements, d.discipline.requirements), pendingRun: bool(dc.pendingRun, d.discipline.pendingRun) },
+    critic: {
+      enabled: bool(cr.enabled, d.critic.enabled),
+      at: num(cr.at, d.critic.at, 0, 1),
+      gate: bool(cr.gate, d.critic.gate),
+      model: typeof cr.model === 'string' && /^[\w.:[\]-]{1,80}$/.test(cr.model.trim()) ? cr.model.trim() : d.critic.model,
+    },
+    checkpoint: {
+      enabled: bool(cp.enabled, d.checkpoint.enabled),
+      afterMinutes: Math.round(num(cp.afterMinutes, d.checkpoint.afterMinutes, 0, 1440)),
+      afterSpawns: Math.round(num(cp.afterSpawns, d.checkpoint.afterSpawns, 0, 500)),
+      repeatMinutes: Math.round(num(cp.repeatMinutes, d.checkpoint.repeatMinutes, 0, 2880)),
+      spawnQuietMinutes: Math.round(num(cp.spawnQuietMinutes, d.checkpoint.spawnQuietMinutes, 0, 1440)),
+      awayHours: num(cp.awayHours, d.checkpoint.awayHours, 0, 72),
+    },
+    ownerRules: {
+      enabled: bool(orl.enabled, d.ownerRules.enabled),
+      maxLines: Math.round(num(orl.maxLines, d.ownerRules.maxLines, 0, 20)),
+      maxChars: Math.round(num(orl.maxChars, d.ownerRules.maxChars, 100, 4000)),
+      maxAgeHours: num(orl.maxAgeHours, d.ownerRules.maxAgeHours, 0, 168),
+      maxMessages: Math.round(num(orl.maxMessages, d.ownerRules.maxMessages, 0, 200)),
+    },
     loops: {
       enabled: bool(lp.enabled, d.loops.enabled),
       escalate: bool(lp.escalate, d.loops.escalate),

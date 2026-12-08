@@ -11,6 +11,8 @@
 import type { Turn } from './capsule.ts';
 import { excerpt } from './capsule.ts';
 import { noul, type JevAnswer, type JevQuestions } from './jev.ts';
+import { PROOF_RULES, type FactSource } from './factproof.ts';
+import { AREA_RULES, areasPromptBlock, candidateArea } from './area.ts';
 
 export const FACT_TYPES = ['decision', 'convention', 'architecture', 'bug', 'gotcha', 'workflow', 'preference', 'reference', 'context'] as const;
 export type FactType = (typeof FACT_TYPES)[number];
@@ -24,6 +26,14 @@ export type Candidate = {
   replaces?: string;
   /** Another project the memory knows, when the fact is about that project and not this one. */
   project?: string;
+  /** The owner's words the model says back it (lib/factproof.ts checks them); not saved. */
+  quote?: string;
+  /** Where the model says the fact comes from; not saved. */
+  source?: FactSource;
+  /** Not backed by the owner's words: saved tagged `unconfirmed`. */
+  unconfirmed?: true;
+  /** The touched area (a Corpags role's slug) a project fact belongs to: tagged `role-<slug>`. */
+  area?: string;
 };
 
 export type KnownFact = { id?: string; text: string; scope: string };
@@ -69,7 +79,7 @@ Before you give a fact, look for a stored fact below on the same topic (the same
 
 Apart from the facts, write "session": one or two sentences, at most 280 characters, in English, saying what this chat has been working on, what was decided and what is still open, so that the next chat on this project knows where things stand. This is the only place for progress. It describes the state at the END of the conversation part: when the part shows that something the note so far calls open, pending, running or not yet verified is now done or verified, say so and drop the old wording. Leave it empty ("") when the conversation part has no real work in it.
 
-Answer with JSON only: {"facts":[{"text":"...","type":"decision|convention|architecture|bug|gotcha|workflow|preference|reference|context","scope":"project|personal","importance":"normal|high","replaces":"<stored id, optional>","project":"<another known project's name, optional>"}],"session":"..."}
+Answer with JSON only: {"facts":[{"text":"...","type":"decision|convention|architecture|bug|gotcha|workflow|preference|reference|context","scope":"project|personal","importance":"normal|high","quote":"<the developer's exact words, or empty>","source":"developer|tool|assistant","replaces":"<stored id, optional>","project":"<another known project's name, optional>"}],"session":"..."}
 At most {MAX} facts. Many conversation parts hold no fact worth saving: then answer {"facts":[],"session":"..."}. Prefer no fact to a doubtful one.`;
 
 /** The fact types the person's layer holds (lib/memory.ts shows no others from it). */
@@ -108,6 +118,8 @@ export type ExtractInput = {
   /** The key of a turn read before that went on since (a background agent's hand-back, more work). */
   again?: string;
   maxFacts: number;
+  /** The Corpags areas the turns touched (lib/area.ts): the model may tag facts with one and gives each a state; `edges`: its edges note's text. */
+  areas?: readonly { slug: string; title: string; edges?: string }[];
   /** Cleans a text before it is sent (secrets out). */
   clean: (text: string) => string;
   maxChars?: number;
@@ -161,16 +173,19 @@ export function extractPrompt(input: ExtractInput): ExtractPrompt {
     ...(others.length > 0 ? [`Other known projects: ${others.join(', ')}`] : []),
     stored ? `Facts already stored (do not repeat them):\n${stored}` : 'No facts are stored yet.',
     ...(input.session?.trim() ? [`This chat's note so far (rewrite it to cover the part below too, as things stand at its end):\n${input.session.trim()}`] : []),
+    ...(input.areas?.length ? [areasPromptBlock(input.areas)] : []),
     ...(again ? ['The turn marked "read before" was read before, at an earlier point, and has gone on since: its answer is the newer one. Bring the note up to date with it; give a fact from it only if it is new.'] : []),
     `Conversation part to read:\n${parts.join('\n\n')}`,
-    `Answer with JSON only, at most ${input.maxFacts} facts, {"facts":[],"session":"..."} when no fact is worth saving.`,
+    input.areas?.length
+      ? `Answer with JSON only, at most ${input.maxFacts} facts: {"facts":[...],"session":"...","areaState":{${input.areas.map((a) => `"${a.slug}":"..."`).join(',')}}}. "areaState" is required, one entry for each touched area, also when no fact is worth saving ("facts":[]); add "areaEdges" only when this part showed a new edge.`
+      : `Answer with JSON only, at most ${input.maxFacts} facts, {"facts":[],"session":"..."} when no fact is worth saving.`,
   ].join('\n\n');
   return { prompt, used, chars, summaryUsed };
 }
 
 /** The system prompt for a limit of facts. */
-export function extractSystem(maxFacts: number): string {
-  return EXTRACT_SYSTEM.replace('{MAX}', String(maxFacts));
+export function extractSystem(maxFacts: number, areas = false): string {
+  return `${EXTRACT_SYSTEM.replace('{MAX}', String(maxFacts))}\n\n${PROOF_RULES}${areas ? `\n\n${AREA_RULES}` : ''}`;
 }
 
 /** Words that mark a fact as session progress rather than knowledge. */
@@ -196,7 +211,7 @@ export function similar(a: string, b: string): boolean {
  * where the fact goes). A fact on a stored fact's topic that says something else is kept: only the
  * model, told to keep one fact per topic, can tell a weaker version from a different fact.
  */
-export function parseCandidates(reply: string, known: readonly KnownFact[], max: number, clean: (text: string) => string, projects: readonly string[] = []): Candidate[] {
+export function parseCandidates(reply: string, known: readonly KnownFact[], max: number, clean: (text: string) => string, projects: readonly string[] = [], areas: readonly string[] = []): Candidate[] {
   const start = reply.indexOf('{');
   const end = reply.lastIndexOf('}');
   if (start < 0 || end <= start) return [];
@@ -229,7 +244,11 @@ export function parseCandidates(reply: string, known: readonly KnownFact[], max:
     // Another project only by a name that was offered; a personal fact belongs to no project.
     const named = typeof r.project === 'string' ? r.project.trim().toLowerCase() : '';
     const project = scope === 'project' && named ? projects.find((p) => p.toLowerCase() === named) : undefined;
-    out.push({ text, type, scope, importance: r.importance === 'high' ? 'high' : 'normal', ...(replaces ? { replaces } : {}), ...(project ? { project } : {}) });
+    const quote = typeof r.quote === 'string' ? r.quote.replace(/\s+/g, ' ').trim().slice(0, 400) : '';
+    const source = r.source === 'developer' || r.source === 'tool' || r.source === 'assistant' ? r.source : undefined;
+    // An area only for a fact of this project, and only one of the touched areas offered.
+    const area = scope === 'project' && !project ? candidateArea(r.area, areas) : undefined;
+    out.push({ text, type, scope, importance: r.importance === 'high' ? 'high' : 'normal', ...(replaces ? { replaces } : {}), ...(project ? { project } : {}), ...(quote ? { quote } : {}), ...(source ? { source } : {}), ...(area ? { area } : {}) });
   }
   return out;
 }

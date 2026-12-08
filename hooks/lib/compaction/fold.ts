@@ -4,8 +4,10 @@
 // are carried through every compaction (one real chat kept ~96k tokens of
 // them, written into the cache again at each of its 67 compactions). A folded
 // message keeps its first lines and a pointer to the archived full text, which
-// the model reads back when it needs it.
+// the model reads back when it needs it. The owner's own words (./owner.ts)
+// are folded only beyond OWNER_TEXT_CAP, and keep their head and tail.
 
+import { capOwnerText, isTypedText, OWNER_TEXT_CAP } from './owner.ts';
 import { noulAnswer } from './request.ts';
 import { estimateTokens, isPinned } from './state.ts';
 import type { CompactionState, JevAsker, JevQuestions, Message, Role } from './types.ts';
@@ -39,16 +41,17 @@ export interface FoldOptions {
 export const DEFAULT_FOLD_OPTIONS: FoldOptions = {
   keepTurns: 2,
   preserveRecentMessages: 6,
-  minChars: { answer: 800, paste: 3000, agent: 800, monitor: 200, task: 400 },
+  minChars: { answer: 800, paste: OWNER_TEXT_CAP, agent: 800, monitor: 200, task: 400 },
   // Jev's keep probabilities for old dialog sit between ~0.15 and ~0.35. On 340
   // messages of a long chat graded in hindsight (did the work after the
   // compaction need more than the first 300 chars?) none was needed beyond its
   // head; Jev ranked the ones related to the ongoing work highest (AUC 0.84).
   // These cut-offs fold ~80% of the text and keep about half of the related
-  // ones. A user's own words are folded only when Jev is quite sure.
+  // ones. A user's own words are folded only when Jev is quite sure, only
+  // beyond OWNER_TEXT_CAP, and keep that much (head and tail).
   keepAt: { answer: 0.3, paste: 0.2, agent: 0.25, monitor: 0.35, task: 0.35 },
   // A progress event's gist is in its first line; a newer one usually repeats it.
-  headChars: { answer: 300, paste: 300, agent: 300, monitor: 120, task: 160 },
+  headChars: { answer: 300, paste: OWNER_TEXT_CAP, agent: 300, monitor: 120, task: 160 },
   previewChars: 240,
   maxRequestTokens: 30_000,
 };
@@ -82,14 +85,6 @@ export const FOLD_MARK = '[jev-governor folded';
 const MIN_SAVING = 250;
 
 const NOTICE = '<task-notification>';
-/** User-side text the engine writes, not a prompt the person typed. */
-const ENGINE_TEXT = /^<(task-notification|system-reminder|local-command-|command-|bash-)/;
-
-/** Text the person typed (not a notification, reminder or command echo the engine wrote). */
-export function isTypedText(text: string): boolean {
-  const trimmed = text.trimStart();
-  return trimmed.length > 0 && !ENGINE_TEXT.test(trimmed);
-}
 
 /** A prompt the person wrote: starts a turn. */
 export function isPrompt(message: Message): boolean {
@@ -164,7 +159,7 @@ export function collectFoldCandidates(
         if (last !== undefined && last > index) supersededBy = last;
       } else if (isPrompt(message)) kind = 'paste';
     }
-    if (!kind) return;
+    if (!kind || (kind === 'paste' && text.length <= OWNER_TEXT_CAP)) return;
     const foldable = foldableChars(text, kind);
     if (foldable < options.minChars[kind] || foldable < options.headChars[kind] + MIN_SAVING) return;
     if (index >= cutoff && supersededBy === undefined) return;
@@ -217,7 +212,7 @@ export function foldQuestion(
   return {
     [`keep_${candidate.id}`]: {
       type: 'noul',
-      instructions: `Message i=${candidate.index} (${what}) should stay in the history verbatim: what the assistant does next still depends on its exact wording or details. Otherwise it is folded to its first lines and a pointer to a file with the full text, which the assistant can read back at any time.${later} It reads: ${preview(text, options.previewChars, options.previewFilter)}`,
+      instructions: `Message i=${candidate.index} (${what}) should stay in the history verbatim: what the assistant does next still depends on its exact wording or details. Otherwise it is folded to its ${candidate.kind === 'paste' ? 'start and end' : 'first lines'} and a pointer to a file with the full text, which the assistant can read back at any time.${later} It reads: ${preview(text, options.previewChars, options.previewFilter)}`,
     },
   };
 }
@@ -289,7 +284,10 @@ export function headOf(text: string, chars: number): string {
   return `${cut.trimEnd()}…`;
 }
 
-/** What a folded message reads: the pointer, then its first lines (a notification keeps its envelope). */
+/**
+ * What a folded message reads: the pointer, then its first lines (a notification keeps its
+ * envelope; the owner's own message its start and end, `headChars` together).
+ */
 export function foldedText(text: string, candidate: Pick<FoldCandidate, 'kind' | 'chars'>, path: string, headChars: number): string {
   const note = `${FOLD_MARK} ${candidate.chars} chars to save context; the full text is in ${path} — read it there if you need it]`;
   if (candidate.kind !== 'answer' && candidate.kind !== 'paste') {
@@ -302,7 +300,7 @@ export function foldedText(text: string, candidate: Pick<FoldCandidate, 'kind' |
       return envelope.replace(new RegExp(`<${name}>[\\s\\S]*?</${name}>`), () => `<${name}>${note}${head ? `\n${head}` : ''}</${name}>`);
     }
   }
-  const head = headOf(text, headChars);
+  const head = candidate.kind === 'paste' ? capOwnerText(text.trim(), headChars) : headOf(text, headChars);
   return `${note}${head ? `\n${head}` : ''}`;
 }
 

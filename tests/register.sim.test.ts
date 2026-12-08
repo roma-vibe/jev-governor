@@ -90,6 +90,10 @@ const invalidations: string[] = [];
 let corpUp = true;
 /** The `requestId` the fake consult answers with. */
 let corpRequest = '9f8e5f6a-7b8c-4d9e-bf0a-2b3c4d5e6f7a';
+/** A fixed text the fake consult answers with (default: a short packet). */
+let corpText: string | undefined;
+/** What the fake service answers to `GET /api/corp/areas` (undefined: 404). */
+let areasAnswer: string | undefined;
 const processRuns: string[][] = [];
 /** The memory service (Mnema) the mod speaks to over HTTP: its facts by memory id, and the requests it got. */
 type FakeFact = { id: string; text: string; kind: string; tags: string[]; status: string; pinned: boolean; importance: { level: string }; createdAt: string; updatedAt: string };
@@ -154,6 +158,8 @@ let jevEffortScore = 2;
 let jevRisky = 0.1;
 /** Briefs: how Jev reads the task (complete? too big? expected steps level, the role it sees). */
 const jevBrief: { complete: number; tooBig: number; steps: number; role?: 'plan_review' | 'implement' | 'docs_tests'; roleP: number } = { complete: 0.1, tooBig: 0.1, steps: 2, roleP: 0.9 };
+/** The critic: how Jev reads an owner's message and his reply while the gate holds (unset: `none`, which never fires). */
+const jevCritic: { kind?: string; reply?: string } = {};
 /** Specialists: the one Jev picks when it is offered (else none). */
 let jevAgentPick: string | undefined;
 /** Specialists: drafts asked of the model, and the name each one gets. */
@@ -202,6 +208,8 @@ function jevReply(body: string): string {
     else if (name === 'steps') answers[name] = { score: jevBrief.steps, confidence: 0.9, probabilities: { [String(jevBrief.steps)]: 1 } };
     else if (name.startsWith('role_') && jevBrief.role)
       answers[name] = { choice: jevBrief.role, confidence: jevBrief.roleP, probabilities: { [jevBrief.role]: jevBrief.roleP } };
+    else if (name === 'critic_kind' && jevCritic.kind) answers[name] = { choice: jevCritic.kind, confidence: 0.9, probabilities: { [jevCritic.kind]: 0.9 } };
+    else if (name === 'critic_reply' && jevCritic.reply) answers[name] = { choice: jevCritic.reply, confidence: 0.9, probabilities: { [jevCritic.reply]: 0.9 } };
     else if (name === 'agent' && jevAgentPick && q.criteria?.[jevAgentPick])
       answers[name] = { choice: jevAgentPick, confidence: 0.9, probabilities: { [jevAgentPick]: 0.9 } };
     else if (q.type === 'choice') answers[name] = { choice: 'none', confidence: 0.9, probabilities: { none: 0.9 } };
@@ -279,10 +287,14 @@ const $ = {
         if (spendRefuse) return { status: 400, ok: false, text: '{"error":{"code":"bad_request","message":"items[0].requests[0].requestId: not a uuid"}}' };
         return { status: 200, ok: true, text: spendAnswer };
       }
+      if (url.startsWith('http://127.0.0.1:9911/api/corp/areas?')) {
+        if (!corpUp) throw new Error('fetch failed: connect ECONNREFUSED 127.0.0.1');
+        return areasAnswer === undefined ? { status: 404, ok: false, text: '' } : { status: 200, ok: true, text: areasAnswer };
+      }
       if (url.startsWith('http://127.0.0.1:9911/')) {
         corpCalls.push(JSON.parse(init.body));
         if (!corpUp) throw new Error('fetch failed: connect ECONNREFUSED 127.0.0.1');
-        return { status: 200, ok: true, text: JSON.stringify({ requestId: corpRequest, status: 'packet', text: `# Work packet ${corpRequest}\nAdvisor says hello.`, facts: [{ id: 'x' }] }) };
+        return { status: 200, ok: true, text: JSON.stringify({ requestId: corpRequest, status: 'packet', text: corpText ?? `# Work packet ${corpRequest}\nAdvisor says hello.`, facts: [{ id: 'x' }] }) };
       }
       if (url.startsWith('http://127.0.0.1:87')) return mnemaFake(url, init);
       bodies.push(init.body);
@@ -825,12 +837,53 @@ describe('jev-governor hooks against a fake engine', () => {
     jevTier = 'standard';
     contextTokens = 40_000;
     try {
+      // A session's first request is a task turn (opus, lib/taskturn.ts): a greeting comes first.
+      await turn('d0', 'привет');
       expect(await turn('d1', 'переименуй переменную в одном файле')).toBe('claude-sonnet-5-5');
       jevDown = true;
       expect(await turn('d2', 'теперь ещё раз проверь линтер')).toBe('claude-sonnet-5-5');
     } finally {
       jevDown = false;
       jevTier = tierBefore;
+      contextTokens = 412_000;
+    }
+  });
+
+  it('a task turn runs on opus at high, and a notification of that task does not move it down', async () => {
+    await startSession('task-turn-session');
+    messages = oldChat();
+    const turn = async (id: string, text: string, kind?: string): Promise<{ model: string; effort: unknown }> => {
+      if (kind) await emit('prompt.submit', { text, origin: { kind } });
+      await emit('turn.start', { turnId: id, text });
+      let seen = { model: '', effort: undefined as unknown };
+      const step = handlers.get('turn.step')![0]!($, { turnId: id, model: sessionModel, effort: 'low' }, async function* (x: any) {
+        seen = { model: x.model, effort: x.effort };
+        yield x;
+      });
+      for await (const _ of step as AsyncIterable<unknown>) {
+        // drain
+      }
+      return seen;
+    };
+    const tierBefore = jevTier;
+    const scoreBefore = jevEffortScore;
+    jevTier = 'standard';
+    jevEffortScore = 1;
+    contextTokens = 40_000;
+    const spec = `Task: in \`services/corp/src/pipeline/text.rs\` align the \`Critique\` rule with the one in \`services/corp/src/mcp.rs\`. ${'Keep every requirement the rule has now. '.repeat(10)}Extend the rule's test with the new phrases.`;
+    try {
+      expect(await turn('tt1', spec, 'sdk')).toEqual({ model: 'claude-opus-5-5', effort: 'high' });
+      const notice = '<task-notification><status>completed</status><summary>cargo test done</summary></task-notification>';
+      expect((await turn('tt2', notice, 'task-notification')).model).toBe('claude-opus-5-5');
+      const rows = [...files.entries()].filter(([p]) => p.endsWith('task-turn-session.jsonl')).flatMap(([, t]) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+      const reasons = rows.filter((r) => r.kind === 'turn').map((r) => (r.reasons as string[]).join('; '));
+      expect(reasons[0]).toContain('task turn (first request');
+      expect(reasons[1]).toContain('kept opus: task in progress (');
+      // Thanks ends the task: the cost model may move the chat down again.
+      expect((await turn('tt3', 'спасибо', 'sdk')).model).toBe('claude-sonnet-5-5');
+    } finally {
+      jevTier = tierBefore;
+      jevEffortScore = scoreBefore;
       contextTokens = 412_000;
     }
   });
@@ -1010,13 +1063,49 @@ describe('jev-governor hooks against a fake engine', () => {
     const real = '/home/r/.claude/projects/-work-app/persisted-session/tool-results/b4.txt';
     files.set(real, full);
     await emit('tool.call', { tool: 'Bash', tool_use_id: 'p4', command: 'npm test' }, async () => ({ result: { persistedOutputPath: real } }));
+    // A real preview is about 2 KB; the trim never replaces it with something longer.
+    const forgedPreview = forged.replace('\nok\n', `\n${full.slice(0, 2000)}\n`);
     const named = await emit('session.append', {
       door: 'tool-result',
-      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'p4', content: forged }] },
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'p4', content: forgedPreview }] },
     });
     const namedText = JSON.stringify(named.message);
     expect(namedText).not.toContain('PRIVATE KEY MATERIAL');
     expect(namedText).toContain('Tests  1 failed | 3000 passed (3001)');
+  });
+
+  it('a saved output is never brought back larger than the preview, and a huge result is capped (2026-12-03)', async () => {
+    await startSession('capped-session');
+    // `cargo metadata` printed one 1.6 MB JSON line; Claude Code saved it and left a 2 KB preview.
+    const saved = '/home/r/.claude/projects/-work-app/capped-session/tool-results/m1.txt';
+    const json = `{"packages":[${'{"name":"crate","version":"1.0.0"},'.repeat(45_000)}{}]}`;
+    const full = ['warning: unused manifest key', json, 'rc=0', '    Checking m-billing v0.1.0', '    Finished `dev` profile in 2.1s', ''].join('\n');
+    files.set(saved, full);
+    const preview = `<persisted-output>\nOutput too large (${Math.round(full.length / 1024)}KB). Full output saved to: ${saved}\n\nPreview (first 2KB):\n${full.slice(0, 2000)}\n...\n</persisted-output>`;
+    const command = 'cargo metadata --offline --format-version 1 2>&1 | tail -5; cargo check --offline -p m-billing 2>&1 | tail -3';
+    await emit('tool.call', { tool: 'Bash', tool_use_id: 'm1', command }, async () => ({}));
+    const out = await emit('session.append', { door: 'tool-result', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'm1', content: preview }] } });
+    expect(JSON.stringify(out.message).length).toBeLessThan(preview.length + 2_000);
+    const rows = () =>
+      [...files.entries()]
+        .filter(([p]) => p.endsWith('capped-session.jsonl'))
+        .flatMap(([, t]) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l)))
+        .filter((r) => r.kind === 'trim');
+    for (const r of rows()) if (r.applied) expect(r.trim.charsAfter).toBeLessThanOrEqual(r.trim.charsBefore);
+
+    // A 900 KB output no trim can shorten (every line an error line) enters as its head and tail with a note.
+    const big = Array.from({ length: 20_000 }, (_, i) => `error: row ${i} ${'x'.repeat(40)}`).join('\n');
+    await emit('tool.call', { tool: 'Bash', tool_use_id: 'm2', command: 'cat data.csv' }, async () => ({}));
+    const capped = await emit('session.append', { door: 'tool-result', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'm2', content: big }] } });
+    const text = capped.message.content[0].content[0].text as string;
+    expect(text.length).toBeLessThanOrEqual(60_000);
+    expect(text).toMatch(/\[cut \d+ chars: rerun with a filter, or grep \S+m2\.txt\]/);
+    expect(text.startsWith('error: row 0 ')).toBe(true);
+    expect(rows().some((r) => r.applied === false && r.trim.skipped)).toBe(true);
+    expect([...files.keys()].some((p) => p.endsWith('/m2.txt'))).toBe(true);
+    const cap = rows().find((r) => r.trim.kind === 'cap')!;
+    expect(cap).toMatchObject({ applied: true, trim: { charsBefore: big.length, kind: 'cap' } });
+    expect(cap.trim.charsAfter).toBe(text.length);
   });
 
   it('a pruned file read again after it was edited is not a return to pruned output', async () => {
@@ -1581,6 +1670,8 @@ describe('jev-governor hooks against a fake engine', () => {
     contextTokens = 40_000;
     try {
       await startSession('fable-off-session');
+      // A session's first request is a task turn (opus, lib/taskturn.ts): a greeting comes first.
+      await turn('f8a', 'привет');
       expect((await turn('f8', 'переименуй переменную в одном файле')).model).toBe('claude-sonnet-5-5');
     } finally {
       jevTier = tierBefore;
@@ -1968,6 +2059,74 @@ describe('jev-governor hooks against a fake engine', () => {
         }
       });
 
+      it('area edges: the known list is shown, a new edge is saved as a high gotcha fact beside the kept ones, a repeat is not written again, nothing kept is retired', async () => {
+        const setCorp = (corp: Record<string, unknown>): void => {
+          const cfg = JSON.parse(files.get(`${DATA}/config.json`)!);
+          files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, corp }));
+        };
+        const OLD = 'a round trip keeps counters such as uses';
+        const NEW = 'bound numeric values read from a hand-edited bundle';
+        const edgesNotes = () => (mnemaFacts.get(PROJECT) ?? []).filter((f) => f.status === 'active' && f.tags.includes('area-edges'));
+        const editTurn = (user: string, answer: string) => [
+          { role: 'user', text: user, toolUses: [] },
+          { role: 'assistant', text: '', toolUses: [{ tool_use_id: `e-${user.length}`, tool: 'Edit', input: { file_path: '/work/app/ui/src/App.vue', old_string: 'a', new_string: 'b' } }] },
+          { role: 'assistant', text: answer, toolUses: [] },
+        ];
+        setCorp({ enabled: true, url: 'http://127.0.0.1:9911' });
+        areasAnswer = JSON.stringify({ corp: 'app', root: '/work/app', areas: [{ slug: 'ui', title: 'Web UI', paths: ['ui/src/*.vue'] }] });
+        try {
+          await setup('as-edges');
+          const old = addFact(PROJECT, OLD, ['role-ui', 'area-edges', 'auto'], { importance: 'high' });
+          messages = [
+            ...editTurn('почему импорт бандла терял счётчики uses?', 'Нашёл: импорт не переносил uses; исправил и добавил тест на круговой путь.'),
+            ...editTurn('ревьюер ещё заметил, что числа из бандла не ограничены, поправь', 'Готово: числа из бандла теперь ограничены, тесты проходят.'),
+          ];
+          extractReply = JSON.stringify({ facts: [], areaEdges: { ui: [OLD, NEW, 'tiny', NEW.toUpperCase()], other: ['an area that was not touched here at all'] } });
+          await finishTurn('t1');
+          await finishTurn('t2');
+          await flush();
+          expect(extractCalls).toHaveLength(1);
+          expect(extractCalls[0]!.prompt).toContain(`Edges known for ui: ${OLD}`);
+          // The edges note is not an ordinary stored fact.
+          expect(extractCalls[0]!.prompt).not.toContain(`(id ${old.id})`);
+          // One fact an edge: the known one stays as it is, the new one is added beside it.
+          expect(edgesNotes()).toHaveLength(2);
+          expect(edgesNotes().find((f) => f.text === NEW)).toMatchObject({ tags: expect.arrayContaining(['role-ui', 'area-edges', 'auto']), importance: { level: 'high' } });
+          expect(mnemaFacts.get(PROJECT)!.find((f) => f.id === old.id)!.status).toBe('active');
+          expect(ledgerOf('as-edges').find((e) => e.memory?.action === 'extract')).toMatchObject({ memory: { ok: true, edges: 1 } });
+
+          // The same list again (spacing and case aside): nothing is written.
+          await startSession('as-edges-2');
+          extractCalls.length = 0;
+          extractReply = JSON.stringify({ facts: [], areaEdges: { ui: [OLD.toUpperCase(), `  ${NEW}  `] } });
+          const before = writes().length;
+          await finishTurn('t1');
+          await finishTurn('t2');
+          await flush();
+          expect(extractCalls).toHaveLength(1);
+          expect(extractCalls[0]!.prompt).toContain(`Edges known for ui: ${OLD}; ${NEW}`);
+          expect(writes().length).toBe(before);
+          expect(edgesNotes()).toHaveLength(2);
+          expect(ledgerOf('as-edges-2').find((e) => e.memory?.action === 'extract')?.memory.edges).toBeUndefined();
+
+          // The list only grows: a reply that names one new edge and none of the kept ones retires nothing.
+          await startSession('as-edges-3');
+          extractCalls.length = 0;
+          const THIRD = 'update the docs that say what bundles carry';
+          extractReply = JSON.stringify({ facts: [], areaEdges: { ui: [THIRD, 'a round trip keeps counters'] } });
+          await finishTurn('t1');
+          await finishTurn('t2');
+          await flush();
+          expect(extractCalls).toHaveLength(1);
+          expect(edgesNotes().map((f) => f.text).sort()).toEqual([NEW, OLD, THIRD].sort());
+          expect((mnemaFacts.get(PROJECT) ?? []).filter((f) => f.tags.includes('area-edges') && f.status !== 'active')).toHaveLength(0);
+          expect(ledgerOf('as-edges-3').find((e) => e.memory?.action === 'extract')).toMatchObject({ memory: { ok: true, edges: 1 } });
+        } finally {
+          areasAnswer = undefined;
+          setCorp({ enabled: false });
+        }
+      });
+
       it('a fact that is progress, a repeat of a stored one, or holds a secret never reaches the memory', async () => {
         await setup('as-3');
         extractReply = JSON.stringify({
@@ -1993,7 +2152,8 @@ describe('jev-governor hooks against a fake engine', () => {
         files.set(`${DATA}/memory/projects.json`, JSON.stringify({ projects: [{ id: 'repo.github.com.acme.billing', name: 'billing', roots: ['/work/billing'] }] }));
         extractReply = JSON.stringify({
           facts: [
-            { text: PERSONAL, type: 'preference', scope: 'personal', importance: 'high' },
+            // The person's layer takes only what the owner's own words back.
+            { text: PERSONAL, type: 'preference', scope: 'personal', importance: 'high', quote: 'оставим так и запишем это решение' },
             { text: GOOD, type: 'decision', scope: 'project' },
             { text: OTHER, type: 'reference', scope: 'project', project: 'billing' },
             { text: UNKNOWN, type: 'gotcha', scope: 'project', project: 'unknown-project' },
@@ -2161,7 +2321,8 @@ describe('jev-governor hooks against a fake engine', () => {
         extractReply = JSON.stringify({
           facts: [
             { text: WEAKER, type: 'gotcha', scope: 'project' },
-            { text: PRECISE, type: 'gotcha', scope: 'project', replaces: VAGUE.id },
+            // Retiring a stored fact needs the owner's words behind the new one.
+            { text: PRECISE, type: 'gotcha', scope: 'project', replaces: VAGUE.id, quote: 'хорошо, оставим так и запишем' },
           ],
           session: NOTE,
         });
@@ -2191,10 +2352,38 @@ describe('jev-governor hooks against a fake engine', () => {
         const NEW = 'In app translation calls translate.googleapis.com/translate_a/single with client=gtx, which needs no key.';
         // The earlier save added it; its retirement of the old fact did not go through.
         addFact(PROJECT, NEW, ['gotcha', 'auto']);
-        extractReply = JSON.stringify({ facts: [{ text: NEW, type: 'gotcha', scope: 'project', replaces: OLD.id }], session: NOTE });
+        extractReply = JSON.stringify({ facts: [{ text: NEW, type: 'gotcha', scope: 'project', replaces: OLD.id, quote: 'хорошо, оставим так и запишем' }], session: NOTE });
         await cmd('memory save');
         expect(texts(PROJECT).filter((t) => t === NEW)).toHaveLength(1);
         expect(mnemaFacts.get(PROJECT)!.find((f) => f.id === OLD.id)!.status).toBe('superseded');
+      });
+
+      it('an assistant claim is never saved as the owner\'s: no words of theirs, no preference, no retirement, no cost claim (2026-12-04)', async () => {
+        await setup('as-proof');
+        const OLD = addFact(PROJECT, 'The corporation goal loop idle runs end at the wake-up gate and make no model turns at all.', ['context', 'auto']);
+        const PREF = 'The owner prefers that the router state is kept per chat rather than globally for every session.';
+        const CONTRA = 'The corporation goal loop wakes a chat every hour even when the goal inbox holds nothing new.';
+        const COST = 'Goal loop idle runs still cost tokens on every hourly wake-up of the corporation chat.';
+        const PERSONAL = 'The developer always wants a written plan before any code is changed in any project.';
+        extractReply = JSON.stringify({
+          facts: [
+            { text: PREF, type: 'preference', scope: 'project', importance: 'high', source: 'assistant' },
+            { text: CONTRA, type: 'architecture', scope: 'project', replaces: OLD.id, source: 'assistant' },
+            { text: COST, type: 'gotcha', scope: 'project', source: 'assistant' },
+            { text: PERSONAL, type: 'preference', scope: 'personal', quote: 'always write a plan first' },
+          ],
+          session: NOTE,
+        });
+        await setMemory({ autoSaveMaxFacts: 5 });
+        criticReply = '{"keep":[0,1,2,3]}';
+        await cmd('memory save');
+        const saved = (text: string) => mnemaFacts.get(PROJECT)!.find((f) => f.text === text);
+        expect(saved(PREF)).toMatchObject({ tags: expect.arrayContaining(['auto', 'unconfirmed']), importance: { level: 'normal' } });
+        expect(saved(PREF)!.tags).not.toContain('preference');
+        expect(saved(CONTRA)!.tags).toContain('unconfirmed');
+        expect(mnemaFacts.get(PROJECT)!.find((f) => f.id === OLD.id)!.status).toBe('active');
+        expect(saved(COST)).toBeUndefined();
+        expect(texts(ME)).not.toContain(PERSONAL);
       });
     });
 
@@ -2302,6 +2491,101 @@ describe('jev-governor hooks against a fake engine', () => {
         expect((await emit('prompt.submit', { text: 'почини падающую проверку в модуле оплаты' })).context).toHaveLength(1);
       } finally {
         corpUp = true;
+        setCorp({ enabled: false });
+      }
+    });
+
+    it('corp.laterTasks: a new task later in the chat is consulted once, without repeating what was given; chatter, a continuation and a dead service change nothing', async () => {
+      const setCorp = (corp: Record<string, unknown>): void => {
+        const cfg = JSON.parse(files.get(`${DATA}/config.json`)!);
+        files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, corp }));
+      };
+      const rows = (id: string) =>
+        [...files.entries()]
+          .filter(([p]) => p.endsWith(`/${id}.jsonl`))
+          .flatMap(([, t]) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l)))
+          .filter((e) => e.kind === 'memory' && e.memory.action === 'corp')
+          .map((e) => e.memory);
+      service();
+      addFact(PROJECT, 'Payments retry through the queue in src/pay/retry.ts', ['decision']);
+      await setMemory({ enabled: true });
+      setCorp({ enabled: true, url: 'http://127.0.0.1:9911', minTurns: 0, gapMinutes: 120 });
+      corpText = [
+        '# Brief',
+        "## Owner's rules",
+        '### In his own words (each rests on a quote of his messages)',
+        '- [f:rule-aaa111] Drive the avatar only through the motion constructor',
+        '- [f:rule-bbb222] Stop helper processes when done',
+        'Some advice about the task.',
+      ].join('\n');
+      try {
+        await startSession('corp-later');
+        sessionTurns = 0;
+        corpCalls.length = 0;
+        const first = await emit('prompt.submit', { text: 'почини падающую проверку в модуле оплаты' });
+        expect(corpCalls).toHaveLength(1);
+        expect(first.context[1]).toContain('do not call `consult` again');
+        expect(first.context[1]).toContain('[f:rule-aaa111]');
+        expect(rows('corp-later')[0]).toMatchObject({ consulted: true, why: 'first', ok: true });
+
+        // Thanks, a status question and a short follow-up: skipped, with the reason in the journal.
+        expect((await emit('prompt.submit', { text: 'спасибо' })).context).toBeUndefined();
+        await emit('prompt.submit', { text: 'что там по статусу?' });
+        expect(corpCalls).toHaveLength(1);
+        expect(rows('corp-later').slice(1).map((r) => [r.consulted, r.why])).toEqual([[false, 'skipped:light'], [false, 'skipped:light']]);
+
+        // The same topic again, as a long task: a continuation, not a new task.
+        const same = 'Поправь проверку в модуле оплаты: падающую проверку надо сделать устойчивой, добавь повтор платежа в модуле оплаты и тест. '.repeat(4);
+        await emit('prompt.submit', { text: same });
+        expect(corpCalls).toHaveLength(1);
+        expect(rows('corp-later').at(-1)).toMatchObject({ consulted: false, why: 'skipped:same-task' });
+
+        // A new topic: consulted, told what the chat has, and the rules it already has are not repeated.
+        const other = 'Теперь сделай интро для видео: нужна анимация логотипа в `intro.tsx`, добавь звук и титры, обнови сценарий монтажа и отрендери ролик в 4K. '.repeat(3);
+        const later = await emit('prompt.submit', { text: other });
+        expect(corpCalls).toHaveLength(2);
+        expect(corpCalls[1].message).toBe(other);
+        expect(corpCalls[1].shownFactIds).toEqual(expect.arrayContaining(['rule-aaa111', 'rule-bbb222']));
+        expect(later.context).toHaveLength(1);
+        expect(later.context[0]).toContain('Also in force, given to you earlier in this session: [f:rule-aaa111], [f:rule-bbb222].');
+        expect(later.context[0]).not.toContain('Drive the avatar only');
+        expect(later.context[0]).toContain('Some advice about the task.');
+        expect(rows('corp-later').at(-1)).toMatchObject({ consulted: true, why: 'new-task', dropped: 2, ok: true });
+        expect(rows('corp-later').at(-1).detail).toMatch(/^topic /);
+
+        // A dead service: the prompt goes on without a brief, no error.
+        corpUp = false;
+        const third = 'Ещё одна новая задача: перепиши конфигурацию сборки под `vite`, убери старые скрипты, добавь кэш зависимостей и обнови документацию к запуску. '.repeat(3);
+        const dead = await emit('prompt.submit', { text: third });
+        expect(dead.context).toBeUndefined();
+        expect(rows('corp-later').at(-1)).toMatchObject({ consulted: true, why: 'new-task', ok: false });
+      } finally {
+        corpUp = true;
+        corpText = undefined;
+        setCorp({ enabled: false });
+      }
+    });
+
+    it('corp.laterTasks: a resumed chat after a long pause is consulted on its first new task; the cap and the rate limit hold', async () => {
+      const setCorp = (corp: Record<string, unknown>): void => {
+        const cfg = JSON.parse(files.get(`${DATA}/config.json`)!);
+        files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, corp }));
+      };
+      const old = Date.now() - 26 * 3_600_000;
+      store.set('corp-state:corp-resumed', { given: ['rule-old111'], consults: 1, lastAt: old, ownerAt: old, lastTask: 'почини падающую проверку в модуле оплаты' });
+      setCorp({ enabled: true, url: 'http://127.0.0.1:9911', minTurns: 6, maxPerSession: 2 });
+      try {
+        await startSession('corp-resumed');
+        sessionTurns = 9;
+        corpCalls.length = 0;
+        const task = 'Продолжаем проект, но другая задача: добавь экспорт отчётов в `report.ts`, исправь формат дат и обнови документацию.';
+        await emit('prompt.submit', { text: task });
+        expect(corpCalls).toHaveLength(1);
+        expect(corpCalls[0].shownFactIds).toEqual(['rule-old111']);
+        // Right after: the rate limit (6 main turns) holds, whatever the text.
+        await emit('prompt.submit', { text: 'А теперь совсем иное: создай новый модуль `billing.ts`, добавь тесты и перепиши схему базы данных под него.' });
+        expect(corpCalls).toHaveLength(1);
+      } finally {
         setCorp({ enabled: false });
       }
     });
@@ -3325,7 +3609,8 @@ describe('jev-governor hooks against a fake engine', () => {
         expect((await callAgent('r2')).context).toEqual(note);
         // An hour and more without their ends: let go.
         Date.now = () => realNow() + 61 * 60_000;
-        expect((await callAgent('r3')).context).toBeUndefined();
+        // (An hour without a word from the owner also brings the checkpoint note, which is not the cap's.)
+        expect(((await callAgent('r3')).context ?? []).filter((c: string) => !c.includes('<checkpoint-note>'))).toEqual([]);
         Date.now = realNow;
         await spawnSeen('w3');
         await spawnSeen('w4');
@@ -3721,6 +4006,80 @@ describe('jev-governor hooks against a fake engine', () => {
       expect(ledgerOf('claim-check').filter((e) => String(e.text).startsWith('claim:')).map((e) => e.agentId)).toEqual(['coder']);
     });
 
+    it('claim check, firm form: "проверено в живом приложении" after an edit and no page read gets the firm note; a page read clears it', async () => {
+      await startSession('claim-live');
+      await emit('turn.start', { turnId: 'cl-1', text: 'Fix the page' });
+      await edit('cl-e1', 'ui');
+      const answer = 'Готово. Проверено в живом приложении.';
+      const firm = await emit('turn.complete', { turnId: 'cl-1', agentId: 'ui', answer, reason: 'answer', isAborted: false, durationMs: 1 }, async () => ({ text: answer }));
+      expect(firm.text).toContain('<claim-note>Not verified: the answer claims "Проверено в живом приложении."');
+      await call('cl-r1', { tool: 'mcp__Claude_Browser__read_page', agentId: 'ui' });
+      const clear = await emit('turn.complete', { turnId: 'cl-1', agentId: 'ui', answer, reason: 'answer', isAborted: false, durationMs: 1 }, async () => ({ text: answer }));
+      expect(clear.text).toBe(answer);
+    });
+
+    it('checkpoint: 20 subagent launches bring one note once 15 minutes have passed since the owner wrote; the owner writing starts over; subagents never get it; an away message changes the wording', async () => {
+      await startSession('checkpoint');
+      const realNow = Date.now;
+      const at = (min: number): void => {
+        Date.now = () => realNow() + min * 60_000;
+      };
+      try {
+        at(0);
+        await emit('prompt.submit', { text: 'Build the landing page' });
+        await emit('turn.start', { turnId: 'cp-1', text: 'Build the landing page' });
+        const spawn = (n: number): Promise<any> =>
+          emit('agent.spawn', { tool_use_id: `cp-s${n}`, subagentType: 'general-purpose', description: `part ${n}`, prompt: `Build part ${n}.`, parentModel: 'claude-opus-5-5' }, async () => ({ agentId: `cp-a${n}` }));
+        for (let i = 1; i <= 25; i++) await spawn(i);
+        // The fan-out he just ordered: no note within 15 minutes of his message.
+        expect(await call('cp-t1', { tool: 'Read', file_path: '/work/app/a.ts' })).not.toContain('checkpoint-note');
+        at(16);
+        expect(await call('cp-t2', { tool: 'Read', file_path: '/work/app/a.ts', agentId: 'cp-a1' })).not.toContain('checkpoint-note');
+        const note = await call('cp-t3', { tool: 'Read', file_path: '/work/app/a.ts' });
+        expect(note).toContain('<checkpoint-note>');
+        expect(note).toContain('25 subagent launches');
+        expect(note).toContain('Go on only after he answers');
+        // After the first note only the clock brings the next, three hours on.
+        for (let i = 26; i <= 50; i++) await spawn(i);
+        at(120);
+        expect(await call('cp-t4', { tool: 'Read', file_path: '/work/app/a.ts' })).not.toContain('checkpoint-note');
+        at(130);
+        await emit('prompt.submit', { text: 'Я спать, меня не спрашивай ничего, продолжай' });
+        await spawn(51);
+        expect(await call('cp-t5', { tool: 'Read', file_path: '/work/app/a.ts' })).not.toContain('checkpoint-note');
+        at(191);
+        const away = await call('cp-t6', { tool: 'Read', file_path: '/work/app/a.ts' });
+        expect(away).toContain('he said he is away: do not wait for an answer');
+        const marks = ledgerOf('checkpoint').filter((e) => String(e.text).startsWith('checkpoint:'));
+        expect(marks.map((e) => e.text)).toEqual(['checkpoint: 1 (no owner message for the interval)', 'checkpoint: 2 (owner away)']);
+      } finally {
+        Date.now = realNow;
+      }
+    });
+
+    it('owner rules: the main chat\'s subagent gets his "only / never / только" sentences after its prompt; a subagent\'s own child and a fork do not', async () => {
+      await startSession('owner-rules');
+      await emit('prompt.submit', { text: 'Сделай лендинг. Только React, без Next. Нельзя трогать backend. Never mind the English line. Thanks.' });
+      let seen: any;
+      const run = async (extra: Record<string, unknown>): Promise<any> => {
+        await emit('agent.spawn', { tool_use_id: 'or-s', subagentType: 'general-purpose', description: 'Landing', prompt: 'Build the landing page.', parentModel: 'claude-opus-5-5', ...extra }, async (x: any) => {
+          seen = x;
+          return { agentId: 'or-a' };
+        });
+        return seen;
+      };
+      const main = await run({});
+      expect(main.prompt).toContain('Build the landing page.');
+      expect(main.prompt.indexOf('Build the landing page.')).toBeLessThan(main.prompt.indexOf('Owner rules'));
+      expect(main.prompt).toContain('Owner rules for this task');
+      expect(main.prompt).toContain('- Только React, без Next.\n- Нельзя трогать backend.');
+      // An English line in a Russian message is not his (a pasted brief or the assistant's text).
+      expect(main.prompt).not.toContain('Never mind');
+      expect(main.prompt).not.toContain('Thanks');
+      expect((await run({ parentAgentId: 'lead' })).prompt).not.toContain('Owner rules');
+      expect((await run({ fork: true })).prompt).not.toContain('Owner rules');
+    });
+
     it('says nothing to a main chat that spawned a subagent in the turn', async () => {
       await startSession('parallel-team');
       await emit('turn.start', { turnId: 'pt-1', text: 'Build the whole billing module with API, UI and tests' });
@@ -3888,6 +4247,72 @@ describe('jev-governor hooks against a fake engine', () => {
       } finally {
         files.set(`${DATA}/config.json`, before);
         await emit('command.run', { command: 'jevg', args: 'reload' }, async () => ({ text: '' }));
+      }
+    });
+  });
+
+  describe('the critic (critic.*)', () => {
+    const ledgerOf = (id: string): Record<string, any>[] =>
+      [...files.entries()].filter(([p]) => p.endsWith(`/${id}.jsonl`)).flatMap(([, t]) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+    const check = async (tool: string, input: Record<string, unknown> = {}, agentId?: string): Promise<{ decision: string; reason?: string }> =>
+      emit('tool.check', { tool, input, ...(agentId ? { agentId } : {}) }, async () => ({ decision: 'ask' }));
+    const cmd = async (args: string): Promise<string> => (await emit('command.run', { command: 'jevg', args }, async () => ({ text: '' }))).text;
+
+    it('fires on a new project, holds edits and work agents of the main chat until the poll answer, and is switched per chat', async () => {
+      files.set(`${DATA}/openrouter.key`, 'test-key');
+      try {
+        await startSession('critic-session');
+        jevCritic.kind = 'new_project';
+        const idea = 'Хочу сделать новый сервис: маркетплейс промптов для агентов, с оплатой и рейтингом авторов';
+        const fired = await emit('prompt.submit', { text: idea });
+        const block = (fired.context ?? []).find((c: string) => c.startsWith('## Critic first (jev-governor)'));
+        expect(block).toContain('The FIRST line of its prompt must be exactly `[critic]`.');
+        expect(block).toContain('model `opus`');
+        expect((store.get('critic-state:critic-session') as { pending: boolean }).pending).toBe(true);
+
+        // The gate: the main chat's edits and work agents are refused, reads and a subagent's own calls are not.
+        const denied = await check('Edit', { file_path: '/work/app/a.ts' });
+        expect(denied.decision).toBe('deny');
+        expect(denied.reason).toContain('The critic goes first');
+        expect((await check('Write', { file_path: '/work/app/b.ts' })).decision).toBe('deny');
+        expect((await check('Agent', { prompt: 'Build it', subagent_type: 'general-purpose' })).decision).toBe('deny');
+        expect((await check('Bash', { command: 'git commit -m x' })).decision).toBe('deny');
+        expect((await check('Read', { file_path: '/work/app/a.ts' })).decision).toBe('ask');
+        expect((await check('Bash', { command: 'git status' })).decision).toBe('ask');
+        expect((await check('Agent', { prompt: '[critic]\nSomeone proposes: ...', subagent_type: 'general-purpose' })).decision).toBe('ask');
+        expect((await check('Edit', { file_path: '/work/app/a.ts' }, 'sub-1')).decision).toBe('ask');
+
+        // A poll before the critic ran does not release; after it, the owner's answer does («Обсудить ещё» does not).
+        const poll = (answer: string) => ({ questions: [{ question: 'Что делаем?', header: 'Критик', options: [{ label: 'Моя идея' }, { label: 'Обсудить ещё' }], multiSelect: false }], answers: { 'Что делаем?': answer } });
+        await emit('tool.call', { tool_use_id: 'cp-0', tool: 'AskUserQuestion' }, async () => ({ result: poll('Моя идея') }));
+        expect((await check('Edit')).decision).toBe('deny');
+        await emit('tool.call', { tool_use_id: 'cr-1', tool: 'Agent', prompt: '[critic]\nSomeone proposes: a prompt marketplace', subagent_type: 'general-purpose', description: 'critic' }, async () => ({ result: 'Weak points: ...' }));
+        await emit('tool.call', { tool_use_id: 'cp-1', tool: 'AskUserQuestion' }, async () => ({ result: poll('Обсудить ещё') }));
+        expect((await check('Edit')).decision).toBe('deny');
+        await emit('tool.call', { tool_use_id: 'cp-2', tool: 'AskUserQuestion' }, async () => ({ result: poll('Моя идея') }));
+        expect((await check('Edit')).decision).toBe('ask');
+        expect(store.get('critic-state:critic-session')).toMatchObject({ pending: false, decided: true });
+
+        // One denial in the journal for the whole pending period, however many calls were refused.
+        const events = ledgerOf('critic-session').filter((e) => e.kind === 'critic').map((e) => e.critic.event);
+        expect(events).toEqual(['fired', 'denied', 'ran', 'released']);
+
+        // The owner's reply while pending: a discussion holds the gate; `/jevg critic off` clears it.
+        const second = await emit('prompt.submit', { text: 'Запускаем другой продукт: телеграм-бот для бронирования переговорок в офисе' });
+        expect((second.context ?? []).join('\n')).toContain('Critic first');
+        jevCritic.reply = 'discussion';
+        const held = await emit('prompt.submit', { text: 'А почему ты думаешь, что конкуренты сильнее нас?' });
+        expect((held.context ?? []).join('\n')).toContain('the gate still holds');
+        expect((await check('Edit')).decision).toBe('deny');
+        expect(await cmd('critic')).toContain('Ждёт решения владельца');
+        expect(await cmd('critic off')).toContain('ВЫКЛЮЧЕН');
+        expect((await check('Edit')).decision).toBe('ask');
+        expect(((await emit('prompt.submit', { text: 'Новый проект: ещё один сервис для бронирования переговорок' })).context ?? []).join('\n')).not.toContain('Critic first');
+        expect((store.get('chat:critic-session') as { criticOff?: boolean }).criticOff).toBe(true);
+        expect(await cmd('critic on')).toContain('включён');
+      } finally {
+        delete jevCritic.kind;
+        delete jevCritic.reply;
       }
     });
   });

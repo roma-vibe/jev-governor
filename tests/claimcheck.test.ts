@@ -184,10 +184,12 @@ describe('noteToolCall', () => {
     expect(t).toEqual({ step: 1 });
   });
 
-  it('start_run with a command that is no check records nothing', () => {
+  it('start_run with a command that is no check records no check, only a probe when it succeeded', () => {
     const t = newClaimTrack();
     noteToolCall(t, START, { command: 'npm install' }, '{"exitCode": 0}');
-    expect(t).toEqual({ step: 1 });
+    expect(t).toEqual({ step: 1, lastProbe: 1 });
+    noteToolCall(t, START, { command: 'npm install' }, '{"exitCode": 1}');
+    expect(t).toEqual({ step: 2, lastProbe: 1 });
   });
 
   it('get_run always counts as a check result, without a command', () => {
