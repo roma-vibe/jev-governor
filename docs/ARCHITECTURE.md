@@ -293,9 +293,14 @@ summon critiques the task under discussion); while a critique is pending, one Je
 reply as `decision` (at `critic.at` or more: the gate is released and the agent told to follow it and record it as a
 Corpags decision fact) or `discussion` (the gate holds; a one-line reminder); Jev unavailable releases. Otherwise a
 light message (lib/taskturn.ts) is left alone and one Jev choice question (`new_project`, `big_task`, `pivot`,
-`routine`; state: the message cut to 2000 chars and the last critiqued task) fires when the answer is not `routine`
-at `critic.at` or more, unless it is a `big_task` that continues the last critiqued idea the owner decided on (word
-overlap ≥ 0.5, `SAME_TASK_OVERLAP`; a `new_project` or a `pivot` fires even then). No key or Jev failing: no fire.
+`routine`; state: the message cut to 2000 chars and the last critiqued task) fires when the three firing kinds
+together weigh `critic.at` or more (`firingWeight`: the kinds overlap, so Jev splits its weight between them and the
+top one alone can stay under the bar while `routine` is nearly excluded; live, "turn this script into a new product"
+came back as `new_project 0.48`; without per-kind numbers the top choice's confidence counts; for a message of up to
+4 words, `SHORT_WORDS`, only Jev's own choice counts, at `critic.at` alone: a reply button such as «Отдельный
+worktree» answered the agent's own question and came back as `pivot 0.41` of 0.7 together), unless it is a
+`big_task` that continues the last critiqued idea the owner decided on (word overlap ≥ 0.5, `SAME_TASK_OVERLAP`; a
+`new_project` or a `pivot` fires even then). No key or Jev failing: no fire.
 
 The gate (`critic.gate`), main chat only, never a subagent's own calls: `Edit`, `Write`, `NotebookEdit`,
 `ExitPlanMode`, `Workflow`, `start_session`, Corpags `delegate`/`ladder`, a Bash call that writes files or

@@ -2,7 +2,7 @@
 
 [English](README.md) · **Русский**
 
-![version](https://img.shields.io/badge/version-0.3.45-blue)
+![version](https://img.shields.io/badge/version-0.3.46-blue)
 ![Claude Code](https://img.shields.io/badge/Claude_Code-%E2%89%A5%202.1.287-D97757)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![ToS](https://img.shields.io/badge/ToS-только%20белая%20зона-brightgreen)

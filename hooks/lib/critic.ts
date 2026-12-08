@@ -272,21 +272,49 @@ export async function onOwnerPrompt(s: CriticState, text: string, cfg: CriticCon
 
 export type KindVerdict = { fire: true; kind: Exclude<CriticWhy, 'asked'>; detail: string } | { fire: false; why: `skipped:${string}`; detail?: string };
 
+/** A message of up to this many words is as short as a reply button: the kinds' weights are not summed for it. */
+export const SHORT_WORDS = 4;
+
+/** The kinds that call the critic. */
+const FIRING = ['new_project', 'big_task', 'pivot'] as const;
+type Firing = (typeof FIRING)[number];
+const isFiring = (kind: string): kind is Firing => (FIRING as readonly string[]).includes(kind);
+
 /**
- * Jev's answer to the kind question: fire on `new_project`, `big_task` or `pivot` at `critic.at` or
- * more, unless it is a big task that continues the last critiqued idea whose gate the owner's decision
- * released (a new project or a pivot fires even when it shares words with that idea). No answer: no fire.
+ * How sure Jev is that a message is not routine, and which firing kind it is. The three firing kinds
+ * overlap ("turn this script into a product" is a new project, a big task and a turn at once), so
+ * Jev splits its weight between them and the top kind alone stays under the bar while routine is
+ * nearly excluded: the weight that counts is the three together. Without per-kind numbers it is the
+ * top choice's confidence.
+ */
+export function firingWeight(c: JevChoice): { kind: Firing | undefined; p: number } {
+  const given = FIRING.map((k) => ({ k, p: c.probabilities[k] })).filter((x): x is { k: Firing; p: number } => typeof x.p === 'number' && Number.isFinite(x.p) && x.p > 0);
+  const own = isFiring(c.choice) ? c.choice : undefined;
+  const top = [...given].sort((x, y) => y.p - x.p)[0]?.k;
+  const sum = Math.min(1, given.reduce((n, x) => n + x.p, 0));
+  return { kind: own ?? top, p: Math.max(sum, own ? c.confidence : 0) };
+}
+
+/**
+ * Jev's answer to the kind question: fire when the message is `new_project`, `big_task` or `pivot`
+ * with a weight of `critic.at` or more for the three together (see `firingWeight`), unless it is a
+ * big task that continues the last critiqued idea whose gate the owner's decision released (a new
+ * project or a pivot fires even when it shares words with that idea). A message as short as a reply
+ * button (`SHORT_WORDS`) gives Jev too little to weigh, and is most often the owner's answer to the
+ * agent's own question: only Jev's own choice counts for it, at `critic.at` alone. No answer: no fire.
  */
 export function decideKind(s: CriticState, words: string, c: JevChoice | undefined, cfg: CriticConfig): KindVerdict {
   if (!c) return { fire: false, why: 'skipped:no-jev' };
-  const detail = `${c.choice} ${r2(c.confidence)}`;
-  if (c.choice !== 'new_project' && c.choice !== 'big_task' && c.choice !== 'pivot') return { fire: false, why: 'skipped:routine', detail };
-  if (c.confidence < cfg.at) return { fire: false, why: 'skipped:low-confidence', detail };
-  if (c.choice === 'big_task' && s.decided && s.lastTask) {
+  const short = words.trim().split(/\s+/).filter(Boolean).length <= SHORT_WORDS;
+  const { kind, p } = short ? { kind: isFiring(c.choice) ? c.choice : undefined, p: c.confidence } : firingWeight(c);
+  const own = `${c.choice} ${r2(c.confidence)}`;
+  const detail = short ? `${own}, short message` : kind && r2(p) !== r2(c.confidence) ? `${own}, not routine ${r2(p)}` : own;
+  if (!kind || p < cfg.at) return { fire: false, why: isFiring(c.choice) ? 'skipped:low-confidence' : 'skipped:routine', detail };
+  if (kind === 'big_task' && s.decided && s.lastTask) {
     const overlap = textOverlap(words, s.lastTask);
     if (overlap >= SAME_TASK_OVERLAP) return { fire: false, why: 'skipped:same-task', detail: `${detail}, overlap ${r2(overlap)}` };
   }
-  return { fire: true, kind: c.choice, detail };
+  return { fire: true, kind, detail };
 }
 
 // ------------------------------------------------------------- texts --

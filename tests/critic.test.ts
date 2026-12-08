@@ -181,6 +181,20 @@ describe('critic: the owner turn', () => {
     expect(decideKind(s, IDEA, { choice: 'routine', confidence: 0.9, probabilities: {} }, CFG)).toMatchObject({ fire: false, why: 'skipped:routine' });
     expect(decideKind(s, IDEA, { choice: 'big_task', confidence: 0.59, probabilities: {} }, CFG)).toMatchObject({ fire: false, why: 'skipped:low-confidence' });
     expect(decideKind(s, IDEA, { choice: 'big_task', confidence: 0.6, probabilities: {} }, CFG)).toMatchObject({ fire: true, kind: 'big_task' });
+    // The firing kinds overlap, so their weight counts together: a top kind under the bar still fires when routine is nearly excluded
+    // (seen live: "turn this script into a new product" came back as new_project 0.48 and the critic stayed silent).
+    expect(decideKind(s, IDEA, { choice: 'new_project', confidence: 0.48, probabilities: { new_project: 0.48, big_task: 0.3, pivot: 0.17, routine: 0.05 } }, CFG)).toMatchObject({ fire: true, kind: 'new_project', detail: 'new_project 0.48, not routine 0.95' });
+    expect(decideKind(s, IDEA, { choice: 'new_project', confidence: 0.48, probabilities: { new_project: 0.48, routine: 0.52 } }, CFG)).toMatchObject({ fire: false, why: 'skipped:low-confidence' });
+    // Routine on top, yet the three firing kinds hold the bar together: the strongest of them fires.
+    expect(decideKind(s, IDEA, { choice: 'routine', confidence: 0.4, probabilities: { routine: 0.4, big_task: 0.35, pivot: 0.25 } }, CFG)).toMatchObject({ fire: true, kind: 'big_task' });
+    expect(decideKind(s, IDEA, { choice: 'routine', confidence: 0.55, probabilities: { routine: 0.55, big_task: 0.3, pivot: 0.15 } }, CFG)).toMatchObject({ fire: false, why: 'skipped:routine' });
+    // A reply as short as a button ("Отдельный worktree" answered the agent's own question and reached the critic
+    // with pivot 0.41 of 0.7 together): only Jev's own choice counts, the kinds are not summed.
+    const split = { pivot: 0.41, big_task: 0.2, new_project: 0.09, routine: 0.3 };
+    expect(decideKind(s, 'Отдельный worktree', { choice: 'pivot', confidence: 0.41, probabilities: split }, CFG)).toMatchObject({ fire: false, why: 'skipped:low-confidence', detail: 'pivot 0.41, short message' });
+    expect(decideKind(s, 'Тогда делаем это в отдельном worktree и на новой ветке', { choice: 'pivot', confidence: 0.41, probabilities: split }, CFG)).toMatchObject({ fire: true, kind: 'pivot' });
+    expect(decideKind(s, 'Перепиши всё на Rust', { choice: 'pivot', confidence: 0.87, probabilities: { pivot: 0.87, big_task: 0.1, routine: 0.03 } }, CFG)).toMatchObject({ fire: true, kind: 'pivot' });
+    expect(decideKind(s, 'Отдельный worktree', { choice: 'routine', confidence: 0.4, probabilities: { routine: 0.4, big_task: 0.35, pivot: 0.25 } }, CFG)).toMatchObject({ fire: false, why: 'skipped:routine' });
   });
 
   it('the skip phrase clears the gate, logs skipped:owner and injects nothing', async () => {
