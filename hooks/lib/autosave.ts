@@ -12,7 +12,7 @@ import type { Turn } from './capsule.ts';
 import { excerpt } from './capsule.ts';
 import { noul, type JevAnswer, type JevQuestions } from './jev.ts';
 import { PROOF_RULES, type FactSource } from './factproof.ts';
-import { AREA_RULES, areasPromptBlock, candidateArea } from './area.ts';
+import { AREA_ENTRY_RULES, AREA_RULES, areasPromptBlock, candidateArea, type OutsideFile } from './area.ts';
 
 export const FACT_TYPES = ['decision', 'convention', 'architecture', 'bug', 'gotcha', 'workflow', 'preference', 'reference', 'context'] as const;
 export type FactType = (typeof FACT_TYPES)[number];
@@ -119,7 +119,7 @@ export type ExtractInput = {
   again?: string;
   maxFacts: number;
   /** The Corpags areas the turns touched (lib/area.ts): the model may tag facts with one and gives each a state; `edges`: its edges note's text. */
-  areas?: readonly { slug: string; title: string; edges?: string }[];
+  areas?: readonly { slug: string; title: string; edges?: string; entries?: readonly string[]; outside?: readonly OutsideFile[] }[];
   /** Cleans a text before it is sent (secrets out). */
   clean: (text: string) => string;
   maxChars?: number;
@@ -177,15 +177,15 @@ export function extractPrompt(input: ExtractInput): ExtractPrompt {
     ...(again ? ['The turn marked "read before" was read before, at an earlier point, and has gone on since: its answer is the newer one. Bring the note up to date with it; give a fact from it only if it is new.'] : []),
     `Conversation part to read:\n${parts.join('\n\n')}`,
     input.areas?.length
-      ? `Answer with JSON only, at most ${input.maxFacts} facts: {"facts":[...],"session":"...","areaState":{${input.areas.map((a) => `"${a.slug}":"..."`).join(',')}}}. "areaState" is required, one entry for each touched area, also when no fact is worth saving ("facts":[]); add "areaEdges" only when this part showed a new edge.`
+      ? `Answer with JSON only, at most ${input.maxFacts} facts: {"facts":[...],"session":"...","areaState":{${input.areas.map((a) => `"${a.slug}":"..."`).join(',')}}}. "areaState" is required, one entry for each touched area, also when no fact is worth saving ("facts":[]); add "areaEdges" only when this part showed a new edge${input.areas.some((a) => a.entries !== undefined) ? ', "areaEntries" only when it showed a place that is easy to miss' : ''}.`
       : `Answer with JSON only, at most ${input.maxFacts} facts, {"facts":[],"session":"..."} when no fact is worth saving.`,
   ].join('\n\n');
   return { prompt, used, chars, summaryUsed };
 }
 
 /** The system prompt for a limit of facts. */
-export function extractSystem(maxFacts: number, areas = false): string {
-  return `${EXTRACT_SYSTEM.replace('{MAX}', String(maxFacts))}\n\n${PROOF_RULES}${areas ? `\n\n${AREA_RULES}` : ''}`;
+export function extractSystem(maxFacts: number, areas = false, entries = false): string {
+  return `${EXTRACT_SYSTEM.replace('{MAX}', String(maxFacts))}\n\n${PROOF_RULES}${areas ? `\n\n${AREA_RULES}${entries ? `\n\n${AREA_ENTRY_RULES}` : ''}` : ''}`;
 }
 
 /** Words that mark a fact as session progress rather than knowledge. */

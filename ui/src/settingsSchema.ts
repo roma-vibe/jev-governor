@@ -762,6 +762,12 @@ export function getSections(): Section[] {
           help: t('Corpags roles that own parts of the code get their area’s knowledge: saved facts are tagged with the area they touch, each area keeps a short state note, the memory is also read at a commit and before a compaction, and a consult names the task’s files. Needs the corporations.'),
         },
         {
+          path: 'memory.areaEntries',
+          label: t('Entry points of an area'),
+          kind: 'bool',
+          help: t('An area also keeps the places that are easy to miss when it changes: a second path to the same data, a fallback, a caller in another module. The area card of a consult shows them as where to start. Only files found on disk are kept. Needs area cards. Off by default: in a measured run it did not shorten the reading before the first edit, and the sessions cost more.'),
+        },
+        {
           path: 'memory.related',
           label: t('Related projects'),
           kind: 'bool',

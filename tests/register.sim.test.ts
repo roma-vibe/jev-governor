@@ -2127,6 +2127,106 @@ describe('jev-governor hooks against a fake engine', () => {
         }
       });
 
+      it('area entry points: the known paths are shown, a new place whose file is on disk is saved as a fact, a kept path and a missing file add nothing; memory.areaEntries off asks for none and saves none', async () => {
+        // Without `areaEntries` the key is removed, so the tests after this one run on the default (off).
+        const setConfig = (corp: Record<string, unknown>, areaEntries?: boolean): void => {
+          const cfg = JSON.parse(files.get(`${DATA}/config.json`)!);
+          const { areaEntries: _was, ...memory } = cfg.memory ?? {};
+          files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, corp, memory: areaEntries === undefined ? memory : { ...memory, areaEntries } }));
+        };
+        const KEPT = 'ui/src/legacy.ts: the old form still posts through this file';
+        const WHY = 'the server renders the same list on a second path';
+        const entryNotes = () => (mnemaFacts.get(PROJECT) ?? []).filter((f) => f.status === 'active' && f.tags.includes('area-entry'));
+        const editTurn = (user: string, answer: string) => [
+          { role: 'user', text: user, toolUses: [] },
+          { role: 'assistant', text: '', toolUses: [{ tool_use_id: `n-${user.length}`, tool: 'Edit', input: { file_path: '/work/app/ui/src/App.vue', old_string: 'a', new_string: 'b' } }] },
+          { role: 'assistant', text: answer, toolUses: [] },
+        ];
+        const turns = () => [
+          ...editTurn('почему список в письме расходится со списком на странице?', 'Нашёл: сервер рисует тот же список вторым путём в ui/server/routes.ts; поправил оба места.'),
+          ...editTurn('добавь тест, чтобы эти два места больше не расходились', 'Готово: тест сравнивает оба пути, проходит.'),
+        ];
+        setConfig({ enabled: true, url: 'http://127.0.0.1:9911' }, true);
+        areasAnswer = JSON.stringify({ corp: 'app', root: '/work/app', areas: [{ slug: 'ui', title: 'Web UI', paths: ['ui/src/*.vue'] }] });
+        files.set('/work/app/ui/src/legacy.ts', '// old form');
+        files.set('/work/app/ui/server/routes.ts', '// second path');
+        try {
+          await setup('as-entries');
+          const kept = addFact(PROJECT, KEPT, ['role-ui', 'area-entry', 'auto'], { importance: 'high' });
+          messages = turns();
+          extractReply = JSON.stringify({ facts: [], areaEntries: { ui: [{ path: 'ui/src/legacy.ts', why: 'the same place said in other words' }, { path: './ui/server/routes.ts', why: WHY }], other: [{ path: 'src/a.ts', why: 'an area that was not touched here' }] } });
+          await finishTurn('t1');
+          await finishTurn('t2');
+          await flush();
+          expect(extractCalls).toHaveLength(1);
+          expect(extractCalls[0]!.prompt).toContain('Entry points known for ui: ui/src/legacy.ts');
+          expect(extractCalls[0]!.system).toContain('"areaEntries"');
+          // An entry point is not an ordinary stored fact.
+          expect(extractCalls[0]!.prompt).not.toContain(`(id ${kept.id})`);
+          expect(entryNotes().map((f) => f.text).sort()).toEqual([KEPT, `ui/server/routes.ts: ${WHY}`].sort());
+          expect(entryNotes().find((f) => f.text !== KEPT)).toMatchObject({ tags: expect.arrayContaining(['role-ui', 'area-entry', 'auto']), importance: { level: 'high' } });
+          expect(ledgerOf('as-entries').find((e) => e.memory?.action === 'extract')).toMatchObject({ memory: { ok: true, entries: 1 } });
+
+          // A file that is not on disk is never kept.
+          await startSession('as-entries-2');
+          extractCalls.length = 0;
+          messages = turns();
+          extractReply = JSON.stringify({ facts: [], areaEntries: { ui: [{ path: 'ui/src/gone.ts', why: 'a file the model made up or one that was removed' }] } });
+          const before = writes().length;
+          await finishTurn('t1');
+          await finishTurn('t2');
+          await flush();
+          expect(extractCalls).toHaveLength(1);
+          expect(extractCalls[0]!.prompt).toContain('Entry points known for ui: ui/src/legacy.ts, ui/server/routes.ts');
+          expect(writes().length).toBe(before);
+          expect(ledgerOf('as-entries-2').find((e) => e.memory?.action === 'extract')?.memory.entries).toBeUndefined();
+
+          // The model names no place, but the part read a file outside the area three times: it is shown as a
+          // candidate and kept with a reason that says only that.
+          files.set('/work/app/ui/server/api.ts', '// api');
+          await startSession('as-entries-r');
+          extractCalls.length = 0;
+          const reads = [1, 2, 3].map((n) => ({ role: 'assistant', text: '', toolUses: [{ tool_use_id: `r-${n}`, tool: n === 2 ? 'Bash' : 'Read', input: n === 2 ? { command: 'cd /work/app && sed -n 1,40p ui/server/api.ts' } : { file_path: '/work/app/ui/server/api.ts' } }] }));
+          const [ask, ...rest] = turns();
+          messages = [ask!, ...reads, ...rest];
+          extractReply = JSON.stringify({ facts: [] });
+          await finishTurn('t1');
+          await finishTurn('t2');
+          await flush();
+          expect(extractCalls).toHaveLength(1);
+          expect(extractCalls[0]!.prompt).toContain("Files outside ui's own paths that this part looked at or changed: ui/server/api.ts (read 3 times)");
+          expect(entryNotes().map((f) => f.text)).toContain('ui/server/api.ts: read 3 times while Web UI was changed');
+          expect(ledgerOf('as-entries-r').find((e) => e.memory?.action === 'extract')).toMatchObject({ memory: { ok: true, entries: 1 } });
+
+          // Off: the extraction is not asked for entry points and an offered one is not saved.
+          setConfig({ enabled: true, url: 'http://127.0.0.1:9911' }, false);
+          files.set('/work/app/ui/src/third.ts', '// third');
+          await startSession('as-entries-3');
+          extractCalls.length = 0;
+          messages = turns();
+          extractReply = JSON.stringify({ facts: [], areaEntries: { ui: [{ path: 'ui/src/third.ts', why: 'a third place that would be kept when on' }] } });
+          await finishTurn('t1');
+          await finishTurn('t2');
+          await flush();
+          expect(extractCalls).toHaveLength(1);
+          expect(extractCalls[0]!.prompt).not.toContain('Entry points known');
+          expect(extractCalls[0]!.system).not.toContain('"areaEntries"');
+          expect(entryNotes()).toHaveLength(3);
+          // Off: a consult asks the service to leave the entry points out of the cards.
+          corpCalls.length = 0;
+          sessionTurns = 0;
+          await emit('prompt.submit', { text: 'почини падающую проверку списка на странице' });
+          expect(corpCalls.at(-1)).toMatchObject({ entries: false });
+        } finally {
+          areasAnswer = undefined;
+          files.delete('/work/app/ui/src/legacy.ts');
+          files.delete('/work/app/ui/server/routes.ts');
+          files.delete('/work/app/ui/src/third.ts');
+          files.delete('/work/app/ui/server/api.ts');
+          setConfig({ enabled: false });
+        }
+      });
+
       it('a fact that is progress, a repeat of a stored one, or holds a secret never reaches the memory', async () => {
         await setup('as-3');
         extractReply = JSON.stringify({
@@ -2478,6 +2578,8 @@ describe('jev-governor hooks against a fake engine', () => {
         expect(corpCalls).toHaveLength(1);
         expect(corpCalls[0]).toMatchObject({ message: 'почини падающую проверку в модуле оплаты', depth: 'light', client: 'claude-code', session: 'corp-on' });
         expect(corpCalls[0].shownFactIds.length).toBeGreaterThan(0);
+        // Entry points are off by default: the consult asks the service to leave them out of the cards.
+        expect(corpCalls[0].entries).toBe(false);
         expect(result.context[0]).toContain(`(id ${corpCalls[0].shownFactIds[0]})`);
         // The ledger names the request the consult opened.
         expect(ledgerOf('corp-on').find((e) => e.kind === 'memory' && e.memory.action === 'corp')?.memory).toMatchObject({ ok: true, requestId: corpRequest });

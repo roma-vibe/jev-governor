@@ -467,6 +467,57 @@ answer from the service there are no areas and everything else works as before.
 5. Consult body: `files` (paths named in the owner's message, then this chat's edited files newest first,
    absolute, at most 20); with none and areas known, `areas`: Jev's `choice` over the area titles plus `none`,
    kept at confidence 0.6 or more (no Jev key: none). One Jev call per consult at most.
+6. Entry points (`memory.areaEntries`, 0.3.47, **off by default**): beside the state and the edges an area can
+   keep the places that are easy to miss when it changes next (a second path to the same data, a stand-in, a
+   caller in another module), so the next chat starts there instead of finding them by reading around.
+   - Why it is off. Measured on 2026-12-08: ten Opus sessions at high effort on one task, five with the
+     `Start at` line and five without, the same base commit and the same frozen memory, two blind judges.
+     Tool calls before the first edit: median 33 with the line, 34 without (mean 46 against 35: two of the
+     five sessions with the line read about twice as long). Cost: +23% at the median, +35% at the mean.
+     Quality: the same edges kept in all ten, the general mark 8.75 against 8.5, inside the judges' own
+     spread. So no saving and no gain that can be told from noise. Three causes showed in the transcripts:
+     - The sessions without the line opened the same files on their own before the first edit: the edges
+       led them there.
+     - The sessions with the line read the named files more often (up to three times as often) on top of
+       their own search, not instead of it.
+     - The extraction cannot fill the list well. It named no place in two live sessions (it sees a turn's
+       last message, not what the turn read), and the fallback's reason is mechanical ("read 3 times
+       while ... was changed"). Four of the five places in the measured card were written by hand, so the
+       run was the upper bound of what the feature gives today.
+   - What could make it pay (ideas, none built; each needs its own measurement before the default changes):
+     1. Put the place on the edge instead of in a list of its own: an edge says what must hold, add where
+        it is enforced (`file` and symbol). The edges are what worked; naming the spot replaces a search,
+        while a list of files adds reading.
+     2. Keep only the places a session found late or missed: a file outside the area's paths that was first
+        changed after a failed check, after a review remark or in a follow-up fix commit. "Read often"
+        marks the files everyone finds.
+     3. Take candidates from history, not from one chat: files outside the area's globs that changed in the
+        same commit as the area's files in two commits or more (`git log`), with no model call.
+     4. Word the line as facts, not as a reading list ("card runs start in `x.rs`, `start`"), and drop
+        "Start at", which the sessions took as files to open.
+     5. Show the line only where the search is the weak spot: a weaker model (a Sonnet or Haiku subagent, a
+        contractor's stand-in), or a chat's first task in an area. Opus at high effort finds the files unaided.
+     6. Measure on a task where the baseline misses a place: here the edges score was at its ceiling in both
+        arms (9.5 of 10), so a gain in quality could not show. A bar to pass: fewer calls before the first
+        edit at the median or a missed place caught, at no more than +5% cost.
+   - Candidates are counted, not guessed: a capsule turn keeps what it looked at (`Turn.read`: the Read tool's
+     file and the source files a shell command names, `shellNamedPaths`, one entry a call), and `outsideFiles`
+     gives the source files outside the area's globs that the part changed or read twice or more, at most 8.
+   - The extraction is shown `Entry points known for <slug>: <paths>` and `Files outside <slug>'s own paths
+     that this part looked at or changed: a (read 3 times), b (changed)`, and asked for `areaEntries:
+     {"<slug>": [{path, why}]}` (`AREA_ENTRY_RULES`): only new places, at most 2 a reply, never the area's
+     main files. When it names none, `entriesFromReads` keeps the files changed or read 3 times or more, at
+     most 2, with a reason that says only that.
+   - `parseAreaEntries` keeps a clean relative file path (an absolute one under the root is taken relative;
+     no `..`, an extension) and a reason of 12 to 140 characters, redacted; `entriesToAdd` drops a path the
+     area already holds and a file that is not on disk under the areas' `root` (`$.fs.exists`), and stops at
+     6 an area. Saved one fact a place as `reference` with the text `path: why`, tagged `role-<slug>`,
+     `area-entry`, `auto`, importance high; the list only grows. Entry facts are left out of the facts shown
+     to the extraction model.
+   - Corpags prints them in the area card as one `Start at (...)` line after the edges, only the files found
+     in the caller's checkout. The recall never shows an entry fact as a note (`projectNotes`): the card is
+     its only way into a chat. Off: nothing is asked for or saved, and a consult carries `entries: false`, so
+     the service leaves the line out (this is also the switch an A/B run uses).
 
 ### Who plays the contractors (`contractors.executors`, 0.3.35)
 

@@ -218,6 +218,8 @@ describe('the notes a prompt gets', () => {
       fact('4', 'This chat.', ['context', 'session', 'chat-own'], { updatedAt: '2026-11-09T10:00:00Z' }),
     ];
     expect(projectNotes([...all, all[0]!]).map((n) => n.id)).toEqual(['1']);
+    // An area's entry point is shown by its area card only (the card checks the file is there), never as a note.
+    expect(projectNotes([...all, fact('5', 'src/a.ts: the second path', ['reference', 'role-ui', 'area-entry', 'auto'])]).map((n) => n.id)).toEqual(['1']);
     expect(sessionNotes(all, 'chat-own', 3)).toEqual([
       { text: 'Newer chat.', type: 'context', id: '3', date: '2026-11-02' },
       { text: 'Older chat.', type: 'context', id: '2', date: '2026-10-20' },

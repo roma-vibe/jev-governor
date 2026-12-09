@@ -475,7 +475,7 @@ path, first and last entry time, the mod version, counts and dollar sums; no pro
   refused); 0 turns either off. Counted over the whole session (background agents and subagents' own
   agents included); ledger kind `agent-limit` (`count`, the verdict in `text`).
 - `memory` (0.3.16 adds): `url` (empty: the key file's `base_url`, else http://127.0.0.1:8787), `keyFile`
-  (`~/.config/mnema-mcp/config.toml`), `personal` (empty: the login), `maxPersonal` (6), `sessionNotes` (true), `areaCards` (0.3.40, true),
+  (`~/.config/mnema-mcp/config.toml`), `personal` (empty: the login), `maxPersonal` (6), `sessionNotes` (true), `areaCards` (0.3.40, true), `areaEntries` (0.3.47, false),
   `related` (true), `relatedMax` (2), `relatedAt` (0.6), `autoSaveCheck` (`jev` | `model`), `autoSaveKeepAt` (0.6);
   `autoSaveCheckModel` is `claude-haiku-5-5`, `maxFacts` 14, `maxChars` 3000, `timeoutMs` 4000.
 - `memory` (0.3.5): `enabled` (true since 0.3.17; with no service to be found the memory is simply not used), `server` (`mnema-memory`, the MCP server's name), `autoStart` (true),

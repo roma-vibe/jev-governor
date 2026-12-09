@@ -185,6 +185,9 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     autoSaveCheckModel: 'claude-haiku-5-5',
     sessionNotes: true,
     areaCards: true,
+    // Off by default: in the measured run (10 sessions, 2026-12-08) the entry points did not shorten the
+    // reading before the first edit and the sessions cost more; see "Entry points" in docs/ARCHITECTURE.md.
+    areaEntries: false,
     maxPersonal: 6,
     related: true,
     relatedMax: 2,
@@ -526,6 +529,7 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       autoSaveCheckModel: me.autoSaveCheckModel === 'claude-sonnet-5-5' ? d.memory.autoSaveCheckModel : str(me.autoSaveCheckModel, d.memory.autoSaveCheckModel),
       sessionNotes: bool(me.sessionNotes, d.memory.sessionNotes),
       areaCards: bool(me.areaCards, d.memory.areaCards),
+      areaEntries: bool(me.areaEntries, d.memory.areaEntries),
       maxPersonal: Math.round(num(me.maxPersonal, d.memory.maxPersonal, 0, 20)),
       related: bool(me.related, d.memory.related),
       relatedMax: Math.round(num(me.relatedMax, d.memory.relatedMax, 0, 6)),

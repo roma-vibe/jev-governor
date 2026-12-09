@@ -452,6 +452,14 @@ export type GovernorConfig = {
      * the files and areas of the task. Needs `corp.enabled`; off: none of it.
      */
     areaCards: boolean;
+    /**
+     * Entry points of an area (needs `areaCards`): autosave also keeps the places that are easy to miss
+     * when the area changes (a file and why, `area-entry` facts, only files found on disk), and the
+     * area card of a consult prints them as "Start at". Off (the default, see docs/ARCHITECTURE.md for
+     * the measurement behind it): none are saved and a consult asks the service to leave them out of
+     * the card.
+     */
+    areaEntries: boolean;
     /** Most notes about the person a prompt gets. */
     maxPersonal: number;
     /**
@@ -898,6 +906,8 @@ export type LedgerEntry = {
     areas?: number;
     /** Extract: area edges notes saved. */
     edges?: number;
+    /** Entry points of areas an extraction added (`memory.areaEntries`). */
+    entries?: number;
     files?: number;
   };
   /**

@@ -469,6 +469,10 @@ export default {
     "Карточки областей",
   "Corpags roles that own parts of the code get their area’s knowledge: saved facts are tagged with the area they touch, each area keeps a short state note, the memory is also read at a commit and before a compaction, and a consult names the task’s files. Needs the corporations.":
     "Роли корпорации, владеющие частями кода, получают знания своей области: сохранённые факты помечаются затронутой областью, у каждой области есть короткая заметка о состоянии, память читается ещё и при коммите и перед сжатием, а запрос к корпорации называет файлы задачи. Нужны корпорации.",
+  "Entry points of an area":
+    "Точки входа области",
+  "An area also keeps the places that are easy to miss when it changes: a second path to the same data, a fallback, a caller in another module. The area card of a consult shows them as where to start. Only files found on disk are kept. Needs area cards. Off by default: in a measured run it did not shorten the reading before the first edit, and the sessions cost more.":
+    "Область хранит ещё и места, которые легко пропустить при её изменении: второй путь к тем же данным, запасной вариант, вызов из другого модуля. Карточка области в ответе корпорации показывает их как места, с которых стоит начать. Сохраняются только файлы, которые есть на диске. Нужны карточки областей. По умолчанию выключено: в замере это не сократило чтение кода перед первой правкой, а чаты обошлись дороже.",
   "Notes of the chats":
     "Заметки о чатах",
   "Each chat keeps one short note in its project’s memory: what it did, decided and left open. The next chat on the project gets the last three, so it knows where things stand.":

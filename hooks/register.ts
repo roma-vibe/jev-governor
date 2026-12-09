@@ -61,7 +61,7 @@ import { dropSpares, findProject, isSpareRoot, link, memoryIds, mentioned, noteP
 import { chatTag, isSessionNote, memoryName, mnema, MnemaError, namedProject, personalId, projectId, readMcpConfig, remoteFromGitConfig, SESSION_TAG, type Mnema, type MnemaConfig, type MnemaFact } from './lib/mnema.ts';
 import { displayModel, modelLabel } from './lib/providers.ts';
 import { redact } from './lib/redact.ts';
-import { areaEdgesTags, areaQuestion, areasFresh, areaStateTags, consultFiles, edgeItems, edgesToAdd, isAreaEdges, isAreaState, parseAreaEdges, parseAreas, parseAreaState, pickedArea, roleTag, touchedAreas, type Area, type Areas } from './lib/area.ts';
+import { areaEdgesTags, areaEntryTags, areaQuestion, areasFresh, areaStateTags, consultFiles, edgeItems, edgesToAdd, entriesFromReads, entriesToAdd, entryPath, entryText, isAreaEdges, isAreaEntry, isAreaState, outsideFiles, parseAreaEdges, parseAreaEntries, parseAreas, parseAreaState, pickedArea, roleTag, touchedAreas, type Area, type AreaEntry, type Areas, type OutsideFile } from './lib/area.ts';
 import { workEvent } from './lib/workcalls.ts';
 import { criticQuestions, extractPrompt, extractSystem, keptByJev, parseCandidates, parseSessionNote, realTurn, SHOWN_FACTS, turnKey, type Candidate, type KnownFact } from './lib/autosave.ts';
 import { planSave, type ShownFact } from './lib/factsave.ts';
@@ -2868,7 +2868,8 @@ async function withCorp<E extends { text: string; context?: readonly string[] }>
   try {
     const told = modeToSend('mcp__corpags__consult', executors(), executorsInFile(S.cfgRaw));
     const area = await consultAreas($, e.text);
-    const body = { message: e.text, cwd: S.cwd, depth: c.depth, client: 'claude-code', session: S.session ?? '', shownFactIds: given, ...(told ? { executors: told } : {}), ...area };
+    // `memory.areaEntries` off: the service leaves the entry points out of the area cards.
+    const body = { message: e.text, cwd: S.cwd, depth: c.depth, client: 'claude-code', session: S.session ?? '', shownFactIds: given, ...(told ? { executors: told } : {}), ...area, ...(areaCardsOn() && !S.cfg.memory.areaEntries ? { entries: false } : {}) };
     const response = await withTimeout(
       $.http.fetch(`${c.url}/api/corp/consult`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
       (ms) => $.clock.sleep(ms),
@@ -2937,12 +2938,13 @@ async function consultAreas($: EngineInterface, text: string): Promise<{ files?:
 }
 
 /** The areas the turns touched and the memory their state notes go to; none when area cards are off. */
-async function turnAreas($: EngineInterface, turns: readonly { edited: readonly string[] }[], project: string): Promise<{ touched: Area[]; memory: string }> {
+async function turnAreas($: EngineInterface, turns: readonly { edited: readonly string[] }[], project: string): Promise<{ touched: Area[]; memory: string; root: string }> {
   const areas = await loadAreas($);
-  if (!areas) return { touched: [], memory: project };
+  if (!areas) return { touched: [], memory: project, root: S.cwd };
+  const root = areas.root ?? S.cwd;
   // At most four areas a reading, so the prompt and the answer stay small.
-  const touched = touchedAreas(areas.areas, turns.flatMap((t) => t.edited), S.cwd, areas.root ?? S.cwd).slice(0, 4);
-  return { touched, memory: areas.memory ?? project };
+  const touched = touchedAreas(areas.areas, turns.flatMap((t) => t.edited), S.cwd, root).slice(0, 4);
+  return { touched, memory: areas.memory ?? project, root };
 }
 
 /** A commit of the main chat: what led to it is read now (area cards on), a moment after the call. */
@@ -3158,8 +3160,10 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
     let areaFacts: MnemaFact[] = [];
     // The area's memory did not answer: its notes are not written this time (the old ones could not be retired).
     let areaUnread = false;
-    const area = scope.project ? await turnAreas($, unread, scope.project) : { touched: [], memory: '' };
+    const area = scope.project ? await turnAreas($, unread, scope.project) : { touched: [], memory: '', root: S.cwd };
     const slugs = area.touched.map((a) => a.slug);
+    // Entry points of the touched areas are kept too (`memory.areaEntries`).
+    const entriesOn = slugs.length > 0 && S.cfg.memory.areaEntries;
     const areaElsewhere = slugs.length > 0 && area.memory !== scope.project;
     try {
       [projectFacts, personalFacts, areaFacts] = await withMemory($, async (api) => {
@@ -3183,7 +3187,7 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
     const shownFact = (f: MnemaFact, layer: 'personal' | 'project', memory: string): KnownFact & ShownFact => ({ id: f.id, text: f.text, scope: layer, memory, pinned: f.pinned, importance: f.importance?.level });
     const known: (KnownFact & ShownFact)[] = [
       ...personalFacts.filter((f) => !isSessionNote(f)).sort(newest).map((f) => shownFact(f, 'personal', scope.personal)),
-      ...projectFacts.filter((f) => !isSessionNote(f) && !isAreaState(f) && !isAreaEdges(f)).sort(newest).map((f) => shownFact(f, 'project', scope.project ?? '')),
+      ...projectFacts.filter((f) => !isSessionNote(f) && !isAreaState(f) && !isAreaEdges(f) && !isAreaEntry(f)).sort(newest).map((f) => shownFact(f, 'project', scope.project ?? '')),
     ];
     const others = reg.projects.filter((p) => p !== self);
     const clean = (text: string): string => redact(text).text;
@@ -3193,8 +3197,19 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
       const current = areaFacts.filter((f) => isAreaEdges(f, slug)).sort(newest).reverse();
       if (current.length > 0) edgesNow.set(slug, current);
     }
+    // Each touched area's current entry points (one fact a place), shown by their paths so the model gives only new places.
+    const entriesNow = new Map<string, MnemaFact[]>();
+    for (const slug of entriesOn ? slugs : []) entriesNow.set(slug, areaFacts.filter((f) => isAreaEntry(f, slug)));
+    // The files outside each touched area that this part looked at or changed: the candidates for its entry points.
+    const outsideNow = new Map<string, OutsideFile[]>();
+    for (const a of entriesOn ? area.touched : []) outsideNow.set(a.slug, outsideFiles(a, unread, S.cwd, area.root));
     const built = extractPrompt({
-      areas: area.touched.map((a) => ({ slug: a.slug, title: a.title, edges: edgesNow.get(a.slug)?.map((f) => f.text).join('; ') })),
+      areas: area.touched.map((a) => ({
+        slug: a.slug,
+        title: a.title,
+        edges: edgesNow.get(a.slug)?.map((f) => f.text).join('; '),
+        ...(entriesOn ? { entries: (entriesNow.get(a.slug) ?? []).map((f) => entryPath(f.text)), outside: outsideNow.get(a.slug) ?? [] } : {}),
+      })),
       project: self?.name ?? S.project,
       turns: unread,
       summary,
@@ -3214,7 +3229,7 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
       }
       return reply.text;
     };
-    const reply = await ask('autosave', m.autoSaveModel, extractSystem(m.autoSaveMaxFacts, slugs.length > 0), built.prompt, 'medium');
+    const reply = await ask('autosave', m.autoSaveModel, extractSystem(m.autoSaveMaxFacts, slugs.length > 0, entriesOn), built.prompt, 'medium');
     if (reply === undefined) {
       S.memory.saveFailUntil = Date.now() + AUTOSAVE_RETRY_MS;
       return none(L('Модель не ответила.', 'The model did not answer.'), false);
@@ -3231,6 +3246,21 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
     const states = slugs.length > 0 && !areaUnread ? parseAreaState(reply, slugs, clean) : {};
     // Each area's edges (what to check next time it changes): kept knowledge, redacted, and like the state it skips the check.
     const edges = slugs.length > 0 && !areaUnread ? parseAreaEdges(reply, slugs, clean) : {};
+    // Each area's new entry points (where to start next time): only files that are on disk under the project's root.
+    const entries: Record<string, AreaEntry[]> = {};
+    if (entriesOn && !areaUnread) {
+      const named = parseAreaEntries(reply, slugs, clean, { cwd: S.cwd, root: area.root });
+      for (const a of area.touched) {
+        const slug = a.slug;
+        // The model's places first; with none, the outside files the part read most or changed.
+        const offered = named[slug]?.length ? named[slug] : entriesFromReads(outsideNow.get(slug) ?? [], a.title);
+        if (offered.length === 0) continue;
+        const there = new Set<string>();
+        for (const entry of offered) if (await $.fs.exists(`${area.root.replace(/\/+$/, '')}/${entry.path}`).catch(() => false)) there.add(entry.path);
+        const add = entriesToAdd(entriesNow.get(slug) ?? [], offered, (path) => there.has(path));
+        if (add.length > 0) entries[slug] = add;
+      }
+    }
     const offered = candidates.length;
     if (candidates.length > 0) {
       const list = candidates.map((c, i) => `${i}. [${c.scope}/${c.type}${c.project ? ` → ${c.project}` : ''}${c.unconfirmed ? ', unconfirmed' : ''}] ${c.text}`).join('\n');
@@ -3269,6 +3299,7 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
     let noteSaved = false;
     let statesSaved = 0;
     let edgesSaved = 0;
+    let entriesSaved = 0;
     try {
       await withMemory(
         $,
@@ -3280,7 +3311,7 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
             const target = c.scope === 'personal' ? scope.personal : (other?.id ?? scope.project!);
             // A project the chat is not in: its stored facts are read once, so the same thing is not saved there twice.
             if (other && !otherFacts.has(other.id)) otherFacts.set(other.id, (await api.facts(other.id, { limit: 300 })).facts);
-            const held = (other ? otherFacts.get(other.id)! : target === scope.personal ? personalFacts : projectFacts).filter((f) => !isSessionNote(f) && !isAreaState(f) && !isAreaEdges(f));
+            const held = (other ? otherFacts.get(other.id)! : target === scope.personal ? personalFacts : projectFacts).filter((f) => !isSessionNote(f) && !isAreaState(f) && !isAreaEdges(f) && !isAreaEntry(f));
             // `replaces` retires only a fact shown, of the same memory, not pinned and not core; a copy is not added twice.
             const plan = planSave(c, target, shown, held);
             const tags = [...(c.unconfirmed ? ['auto', 'unconfirmed'] : ['auto']), ...(c.area && target === scope.project ? [roleTag(c.area)] : [])];
@@ -3313,6 +3344,11 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
             if (add.length === 0) continue;
             for (const item of add) await api.addFact(area.memory, { text: item, type: 'gotcha', tags: areaEdgesTags(slug), importance: 'high' });
             edgesSaved++;
+          }
+          // An area's entry points, one fact a place; like the edges the list only grows.
+          for (const [slug, add] of Object.entries(entries)) {
+            for (const entry of add) await api.addFact(area.memory, { text: entryText(entry), type: 'reference', tags: areaEntryTags(slug), importance: 'high' });
+            entriesSaved += add.length;
           }
         },
         45_000,
@@ -3348,6 +3384,7 @@ async function saveFromDialog($: EngineInterface, why: 'turns' | 'idle' | 'manua
         ...(noteSaved ? { sessions: 1 } : {}),
         ...(statesSaved > 0 ? { areas: statesSaved } : {}),
         ...(edgesSaved > 0 ? { edges: edgesSaved } : {}),
+        ...(entriesSaved > 0 ? { entries: entriesSaved } : {}),
         ...(scope.project ? { memory: scope.project } : {}),
         ms: Date.now() - started,
       },

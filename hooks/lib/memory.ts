@@ -79,11 +79,18 @@ export function personalNotes(all: readonly MnemaFact[], recalled: readonly Mnem
   return out.map((f) => ({ ...note(f), ...(always.includes(f) ? { always: true as const } : {}) }));
 }
 
-/** The project's notes for a task, as the service ranked them, without the chats' own notes; repeats across aliases dropped. */
+/** The tag of an area's entry points (lib/area.ts `AREA_ENTRY_TAG`; named here so this file needs nothing of that one). */
+const AREA_ENTRY = 'area-entry';
+
+/**
+ * The project's notes for a task, as the service ranked them, without the chats' own notes and
+ * without the areas' entry points (a place to start at is shown by the area card only, which
+ * checks that the file is still there); repeats across aliases dropped.
+ */
 export function projectNotes(recalled: readonly MnemaFact[]): Note[] {
   const out: MnemaFact[] = [];
   for (const f of recalled) {
-    if (f.status !== 'active' || isSessionNote(f)) continue;
+    if (f.status !== 'active' || isSessionNote(f) || f.tags.includes(AREA_ENTRY)) continue;
     if (!out.some((o) => o.id === f.id || o.text === f.text)) out.push(f);
   }
   return out.map((f) => note(f));

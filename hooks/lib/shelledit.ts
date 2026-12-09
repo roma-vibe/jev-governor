@@ -115,3 +115,30 @@ export function shellEditPaths(command: string): string[] {
   for (const m of bare.matchAll(REDIRECT_TO)) if (m[1] && m[1] !== '/dev/null' && FILE_LIKE.test(m[1])) add(m[1]);
   return out;
 }
+
+/** A source file path with at least one folder: `services/corp/src/mcp/ladder.rs`, `/abs/x/app.ts`. */
+const SOURCE_PATH = /(?<![\w@~./-])(?:\.{1,2}\/|~\/|\/)?(?:[\w@.-]+\/)+[\w@.-]+\.(?:[cm]?[jt]sx?|rs|py|go|rb|java|kt|swift|c|cc|cpp|h|hpp|cs|php|vue|svelte|sql|sh)(?![\w.-]|\/)/g;
+/** Most paths one command gives as read. */
+const MAX_NAMED = 40;
+
+/**
+ * The source files a shell command names (`cat`, `sed -n`, `grep` over files, a script that opens
+ * them): what an agent that reads through the shell looked at, as far as the command's text says.
+ * A relative path joins the first `cd`. Only paths with a folder and a source extension: a bare
+ * word or a doc is not counted.
+ */
+export function shellNamedPaths(command: string): string[] {
+  if (typeof command !== 'string' || command === '') return [];
+  const text = command.length > MAX_TEXT ? command.slice(0, MAX_TEXT) : command;
+  const where = whereOf(text);
+  const out: string[] = [];
+  for (const m of text.matchAll(SOURCE_PATH)) {
+    const path = expand(m[0], where.vars);
+    const full = path.startsWith('/') || path.startsWith('~') || where.dir === '' ? path : `${where.dir}/${path}`;
+    if (full.includes('$') || out.includes(full)) continue;
+    out.push(full);
+    if (out.length >= MAX_NAMED) break;
+  }
+  return out;
+}
+

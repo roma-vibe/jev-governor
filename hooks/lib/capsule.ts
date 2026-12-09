@@ -10,7 +10,7 @@
 import { callLabel } from './archive.ts';
 import { estimateTokens } from './compaction/state.ts';
 import type { JevQuestions } from './jev.ts';
-import { shellEditPaths } from './shelledit.ts';
+import { shellEditPaths, shellNamedPaths } from './shelledit.ts';
 import { detectOutcome } from './trim.ts';
 
 export type CapsuleMessage = {
@@ -31,6 +31,11 @@ export type Turn = {
   errors: number;
   /** Files the turn created or edited. */
   edited: string[];
+  /**
+   * Source files the turn looked at, one entry a call that names the file (so a file read three
+   * times is here three times): the Read tool's file and the files a shell command names.
+   */
+  read?: string[];
 };
 
 export type Skeleton = {
@@ -80,6 +85,9 @@ export function excerpt(text: string, max: number): string {
   const tail = max - head;
   return `${flat.slice(0, head).trimEnd()}\n[…]\n${flat.slice(-tail).trimStart()}`;
 }
+
+/** Most read entries one turn keeps. */
+const MAX_TURN_READS = 600;
 
 function oneLine(text: string, max: number): string {
   const flat = text.replace(/\s+/g, ' ').trim();
@@ -138,6 +146,11 @@ export function buildSkeleton(messages: readonly CapsuleMessage[], cwd = ''): Sk
       const result = tool.tool_use_id ? results.get(tool.tool_use_id) : undefined;
       const isError = tool.isError ?? result?.isError ?? false;
       if (isError) current.errors++;
+      // What the turn looked at: where the area's entry points come from (lib/area.ts `outsideFiles`).
+      if (!isError && (current.read?.length ?? 0) < MAX_TURN_READS) {
+        const seen = tool.tool === 'Read' ? [editedPath(tool.input)] : tool.tool === 'Bash' && typeof tool.input.command === 'string' ? shellNamedPaths(tool.input.command) : [];
+        for (const found of seen) if (found) (current.read ??= []).push(relative(found));
+      }
       // Edits made through the shell (an agent in bypass mode writes files with python, sed or a redirect):
       // the turn changed these files too, though the capsule's own file list keeps to the edit tools.
       if (tool.tool === 'Bash' && !isError && typeof tool.input.command === 'string') {
