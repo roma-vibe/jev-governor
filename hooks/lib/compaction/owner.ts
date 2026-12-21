@@ -3,12 +3,11 @@
 // (3-7 Dec) lost 7 of 8 poll answers and every message typed mid-turn:
 // - an AskUserQuestion call looked to Jev like any small tool call, so it was
 //   dropped or truncated; it is pinned now (never asked about, kept verbatim);
-// - a message typed while the agent works is no message of its own: the engine
-//   keeps it beside the tool result it came with (an attachment, out of the
-//   message's `text`), so pruning that result rebuilt or removed the message
-//   and the attachment went with it. `carryQueued` puts its text into the
-//   message for the compaction: Jev sees it, a rebuilt message keeps it, an
-//   untouched one is handed back as the engine's own.
+// - a message typed while the agent works is a queued_command delivery. The
+//   compact hook's API read can put that attachment inside a tool result,
+//   even when the recorded request has a separate block. We track deliveries
+//   as they arrive, recover engine-added reminders on resume, and give Jev
+//   the text while keeping the original result handle and its attachments.
 // Owner text is kept whole up to OWNER_TEXT_CAP characters, beyond it its head and tail.
 
 import type { CallDecision, Message, ToolCall } from './types.ts';
@@ -33,12 +32,13 @@ export function capOwnerText(text: string, cap = OWNER_TEXT_CAP): string {
 }
 
 /** User-side text the engine writes, not a prompt the person typed. */
+export const EXCERPTS_HEADER = 'Earlier conversation excerpts in order, for reference only.';
 const ENGINE_TEXT = /^<(task-notification|system-reminder|local-command-|command-|bash-)/;
 
 /** Text the person typed (not a notification, reminder or command echo the engine wrote). */
 export function isTypedText(text: string): boolean {
   const trimmed = text.trimStart();
-  return trimmed.length > 0 && !ENGINE_TEXT.test(trimmed);
+  return trimmed.length > 0 && !ENGINE_TEXT.test(trimmed) && !trimmed.startsWith(EXCERPTS_HEADER);
 }
 
 /** How the engine renders a message the owner sent while the agent was working. */
@@ -78,15 +78,38 @@ export interface QueuedOwnerText {
   text: string;
 }
 
-type Block = { type?: unknown; text?: unknown; tool_use_id?: unknown };
+type Block = { type?: unknown; text?: unknown; tool_use_id?: unknown; content?: unknown };
+
+/** The engine sometimes folds reminders into the result's text or image blocks.
+ * Only the suffix beyond the tool's actual text is eligible. A file can itself
+ * contain a convincing copy of the reminder, even as the last line. */
+function appendedReminders(content: unknown, original: string): string[] {
+  const text = Array.isArray(content)
+    ? (content as Block[]).filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n')
+    : content;
+  if (typeof text !== 'string' || !text.startsWith(original)) return [];
+  const suffix = text.slice(original.length).trim();
+  const reminders: string[] = [];
+  const wrapper = /<system-reminder>[^]*?<\/system-reminder>\s*/y;
+  while (wrapper.lastIndex < suffix.length) {
+    const match = wrapper.exec(suffix);
+    if (!match) return [];
+    if (isQueuedOwnerText(match[0])) reminders.push(match[0].trim());
+  }
+  return reminders;
+}
 
 /**
  * The owner's mid-turn messages in a conversation read as Messages API
- * messages (`$.session.messages({ as: "api" })`): there they are text blocks
- * after the tool results they came with. Anything else reads as none.
+ * messages (`$.session.messages({ as: "api" })`). Read sibling text blocks
+ * and, when there is a matching raw result, the engine-added suffix.
  */
-export function queuedOwnerTexts(api: unknown): QueuedOwnerText[] {
+export function queuedOwnerTexts(api: unknown, messages: readonly Message[] = []): QueuedOwnerText[] {
   if (!Array.isArray(api)) return [];
+  const raw = new Map<string, string>();
+  for (const message of messages) {
+    for (const result of message.toolResults ?? []) raw.set(result.tool_use_id, result.text);
+  }
   const found: QueuedOwnerText[] = [];
   for (const message of api as { role?: unknown; content?: unknown }[]) {
     if (!message || message.role !== 'user' || !Array.isArray(message.content)) continue;
@@ -98,10 +121,58 @@ export function queuedOwnerTexts(api: unknown): QueuedOwnerText[] {
     for (const block of blocks) {
       if (block?.type === 'text' && typeof block.text === 'string' && isQueuedOwnerText(block.text)) {
         found.push({ toolUseIds, text: block.text.trim() });
+      } else if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string') {
+        const original = raw.get(block.tool_use_id);
+        if (original === undefined) continue;
+        for (const text of appendedReminders(block.content, original)) found.push({ toolUseIds: [block.tool_use_id], text });
       }
     }
   }
   return found;
+}
+
+/** Main turn only. Observe the actual delivery, never a quote inside a tool's
+ * output. This also covers a failed or partial API read at compaction time. */
+export class OwnerDeliveries {
+  private latest: string[] = [];
+  private queued: QueuedOwnerText[] = [];
+
+  reset(): void {
+    this.latest = [];
+    this.queued = [];
+  }
+
+  result(content: readonly Block[]): void {
+    this.latest = content.flatMap((b) => b.type === 'tool_result' && typeof b.tool_use_id === 'string' ? [b.tool_use_id] : []);
+  }
+
+  delivery(content: readonly Block[]): void {
+    for (const block of content) {
+      if (block.type !== 'text' || typeof block.text !== 'string' || !isQueuedOwnerText(block.text)) continue;
+      this.queued.push({ toolUseIds: this.latest, text: capOwnerText(block.text.trim()) });
+    }
+  }
+
+  /** A built-in summary can remove the entire host. Only replay actual deliveries
+   * observed in this turn, never text parsed from previous turns or tool output. */
+  missing(messages: readonly Message[]): string[] {
+    if (!this.queued.length) return [];
+    const intact = new Set(messages.flatMap(m => 'handle' in m && m.handle
+      ? (m.toolResults ?? []).map(r => r.tool_use_id) : []));
+    return this.queued.filter(({ toolUseIds, text }) => {
+      const host = toolUseIds.at(-1);
+      return !(host && intact.has(host)) && !messages.some(m => m.role === 'user' && m.text.includes(text));
+    }).map(item => item.text);
+  }
+
+  read(api: unknown, messages: readonly Message[]): QueuedOwnerText[] {
+    const queued = queuedOwnerTexts(api, messages);
+    const body = (text: string): string => capOwnerText(text).replace(/^<system-reminder>\s*|\s*<\/system-reminder>$/g, '');
+    for (const item of this.queued) {
+      if (!queued.some((q) => body(q.text) === body(item.text))) queued.push(item);
+    }
+    return queued;
+  }
 }
 
 /**
@@ -118,7 +189,7 @@ export function carryQueued<M extends Message>(
   const added = new Map<number, string[]>();
   for (const item of queued) {
     const text = capOwnerText(item.text);
-    if (messages.some((message) => message.text.includes(text))) continue;
+    if (messages.some((message) => message.role === 'user' && message.text.includes(text))) continue;
     const holds = (id: string): number => messages.findIndex((m) => (m.toolResults ?? []).some((r) => r.tool_use_id === id));
     const last = holds(item.toolUseIds[item.toolUseIds.length - 1]!);
     const host = last >= 0 ? last : item.toolUseIds.map(holds).find((index) => index >= 0);

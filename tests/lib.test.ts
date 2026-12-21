@@ -57,7 +57,7 @@ describe('config', () => {
     expect(c.router.upgradeAt).toBe(1);
     expect(c.router.maxEffort).toBe('high');
     expect(c.jev.timeoutMs).toBe(2500);
-    expect(c.models.strong).toBe('claude-opus-5-5');
+    expect(c.models.strong).toBe('claude-opus-5-6');
   });
 
   it('pins mcp-recipes and reads its catalog by default; an empty path turns the marks off', () => {

@@ -13,6 +13,8 @@ import type { GovernorConfig } from './types.ts';
 export type CorpMemory = {
   /** The chat it belongs to. */
   session: string;
+  /** A degraded or unanswered consult was already reported to the owner. */
+  warned?: true;
   /** Fact ids the chat already has (the memory's notes, earlier briefs); forgotten after a compaction. */
   given: string[];
   /** Consults made, when the last one was, and the owner's text it answered (cut). */
@@ -167,6 +169,7 @@ export function readCorpMemory(raw: unknown, session: string): CorpMemory {
   const mem = newCorpMemory(session);
   if (!raw || typeof raw !== 'object') return mem;
   const r = raw as Record<string, unknown>;
+  if (r.warned === true) mem.warned = true;
   if (Array.isArray(r.given)) mem.given = r.given.filter((x): x is string => typeof x === 'string').slice(-GIVEN_MAX);
   if (typeof r.consults === 'number' && Number.isFinite(r.consults)) mem.consults = Math.max(0, Math.floor(r.consults));
   if (typeof r.lastAt === 'number' && Number.isFinite(r.lastAt)) mem.lastAt = r.lastAt;
@@ -177,5 +180,5 @@ export function readCorpMemory(raw: unknown, session: string): CorpMemory {
 
 /** What goes to the store (the turn counter stays out: it means nothing in another process). */
 export function corpMemoryRecord(mem: CorpMemory): Omit<CorpMemory, 'lastTurn' | 'session' | 'shownText'> {
-  return { given: mem.given, consults: mem.consults, lastAt: mem.lastAt, lastTask: mem.lastTask, ownerAt: mem.ownerAt };
+  return { ...(mem.warned ? { warned: true } : {}), given: mem.given, consults: mem.consults, lastAt: mem.lastAt, lastTask: mem.lastTask, ownerAt: mem.ownerAt };
 }

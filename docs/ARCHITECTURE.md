@@ -12,8 +12,8 @@ no token handling (the hooks API cannot read the OAuth session at all).
 
 | Where | Lever | When | Why there |
 |---|---|---|---|
-| Main conversation | effort (`low`…`max`) | every turn | Changing effort keeps the prompt cache on Opus 5.5 / Sonnet 5.5 |
-| Main conversation | model (Sonnet 5.5 ↔ Opus 5.5) | to Sonnet only with `router.mainDowngrade` on (off by default), and then where it pays in dollars: the re-write of the context on Sonnet's cache against what Sonnet saves on output and new cache writes over `expectedTurns` turns; to Opus where the cache is cold or the context small, a confident upgrade (P ≥ 0.8) always | Each model has its own cache; cache reads cost the same on both, so only output and writes differ |
+| Main conversation | effort (`low`…`max`) | every turn | Changing effort keeps the prompt cache on Opus 5.6 / Sonnet 5.6 |
+| Main conversation | model (Sonnet 5.6 ↔ Opus 5.6) | to Sonnet only with `router.mainDowngrade` on (off by default), and then where it pays in dollars: the re-write of the context on Sonnet's cache against what Sonnet saves on output and new cache writes over `expectedTurns` turns; to Opus where the cache is cold or the context small, a confident upgrade (P ≥ 0.8) always | Each model has its own cache; cache reads cost the same on both, so only output and writes differ |
 | In-turn | effort +1 per N failed tool calls (max +2) | during a turn | Evidence beats prediction; cache-safe |
 | Subagents | model + effort | at spawn | A subagent starts with an empty context: switching costs nothing |
 | Subagents | brief template in the Agent tool description, scope note on the task, brief judged by Jev (shadow/on), model by role (`router.roles`) | at spawn | Cost is context over steps, not model price; narrow workers (~100 steps) on complete briefs stay small. Refusal of a too-big or too-thin task happens once per task |
@@ -68,7 +68,7 @@ agent.spawn (not a fork)
   ├─ rank registry specialists by word overlap (≤ 12)
   ├─ Jev: tier_a, tier_b, effort, risky, agent (choice over candidates + none)
   ├─ specialist chosen (P ≥ matchAt)       → its role + skills are prepended to the task
-  ├─ none fits & autoCreate                → $.model.complete (Sonnet 5.5, low effort)
+  ├─ none fits & autoCreate                → $.model.complete (Sonnet 5.6, low effort)
   │                                          drafts {name, description, prompt, tools,
   │                                          reuse_skills, new_skills} → saved to the registry,
   │                                          used for this task and every similar one later;
@@ -274,6 +274,12 @@ consult's time and task text, when the owner last wrote) lists the fact ids the 
 that line (`dropGiven`), which covers a service that did not know the ids. A main compaction forgets the list (the old
 brief may be gone from the context), the counters stay. The block carries one line (`NO_RECONSULT`, lib/corp.ts): this
 is the answer for the current task, do not call `consult` again for it.
+
+Consult responses keep their `status` and a short filtered `degraded` reason.
+A packet can be intentional. Only a degradation signal or an unanswered
+request triggers the session’s warning toast. The `warned` bit persists with
+`S.corp`, including across resume. A degraded reply remains usable context
+with an explicit notice.
 
 ### The critic (`critic.*`)
 
@@ -658,10 +664,18 @@ it would share with this one is the ledger.
 - `hooks/lib/history.ts` — compact recent-conversation view for Jev.
 - `hooks/lib/registry.ts` — agents/skills validation, ranking, drafting prompt.
 - `hooks/lib/jev.ts` — System One protocol over an injected transport.
-- `hooks/lib/compaction/` — vendored fast-jev-compaction (MIT) + adapter; `fit.ts` shrinks the Jev
-  state, `owner.ts` keeps the owner's words: AskUserQuestion calls pinned, mid-turn messages
-  (an attachment beside a tool result, seen only in `$.session.messages({ as: "api" })`) carried
-  into that message's text, typed text folded or abridged only beyond 4000 chars.
+- `hooks/lib/compaction/` — vendored fast-jev-compaction (MIT) + adapter. `fit.ts` shrinks the Jev
+  state. `images.ts` reads Read dimensions and counts nested API image blocks. `state.ts`
+  keeps current-turn images and a bounded set of short observations from described calls.
+  `owner.ts` protects poll answers and messages sent mid-turn. Main tracks
+  `queued_command` deliveries at `session.append` for the turn. The compact hook also checks
+  `$.session.messages({ as: "api" })`. In Claude Code 2.1.353 a reminder beside a result in the
+  recorded request can appear **inside** that result here, after the raw output, even on an
+  image. Only the engine-added suffix or a sibling text block qualifies. Jev sees the update
+  in the host's text. The engine gets its original handle back with the attachment intact.
+  If a built-in summary drops the host, a hidden reminder carries the current turn’s
+  observed deliveries only. A refusal is logged without their text.
+  `fold.ts` dates old dialog at append and prepares excerpts for a hidden plugin reminder.
 - `hooks/lib/archive.ts` — pruned calls to files, pointers in the compacted history.
 - `hooks/lib/capsule.ts` — the new-chat capsule: turns, Jev turn selection, rendering, paste prompt.
 - `hooks/lib/spend.ts`, `hooks/lib/spendsync.ts` — spend rows from the ledger and their sync to Corpags; `scripts/spend-sync.ts` — the backfill.

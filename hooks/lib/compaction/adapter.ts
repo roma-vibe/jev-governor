@@ -1,7 +1,8 @@
 // Session ↔ library mapping for Jev compaction, adapted from
 // tamaratran/fast-jev-compaction hooks/fast-jev.ts (MIT): messages the
 // library returns untouched are handed back as the engine's own objects
-// (handles included), rebuilt ones as fresh messages.
+// (handles included), rebuilt tool results as fresh messages. Both judge passes share the
+// governor’s image and observation policy.
 
 import { compact, limitPruning, reductionRatio, resolveOptions } from './compact.ts';
 import { askFolds, collectFoldCandidates, type FoldDecision, type FoldOptions } from './fold.ts';
@@ -92,6 +93,6 @@ export async function planFolds(
   const candidates = collectFoldCandidates(messages, fold);
   if (candidates.length === 0) return { decisions: [], requests: 0 };
   const resolved = resolveOptions(options);
-  const state = fitState(messages, collectToolCalls(messages, resolved.preserveRecentMessages), resolved);
+  const state = fitState(messages, collectToolCalls(messages, resolved.preserveRecentMessages, resolved.evidenceChars), resolved);
   return askFolds(asker, state.state, state.tokens, candidates, messages, fold);
 }

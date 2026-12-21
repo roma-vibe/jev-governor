@@ -5,9 +5,11 @@
 // them, written into the cache again at each of its 67 compactions). A folded
 // message keeps its first lines and a pointer to the archived full text, which
 // the model reads back when it needs it. The owner's own words (./owner.ts)
-// are folded only beyond OWNER_TEXT_CAP, and keep their head and tail.
+// are folded only beyond OWNER_TEXT_CAP, and keep their head and tail. A
+// handled row cannot be edited in place. The live hook dates standalone
+// excerpts at append, then delivers them as a hidden note, never a new reply.
 
-import { capOwnerText, isTypedText, OWNER_TEXT_CAP } from './owner.ts';
+import { capOwnerText, EXCERPTS_HEADER, isTypedText, OWNER_TEXT_CAP } from './owner.ts';
 import { noulAnswer } from './request.ts';
 import { estimateTokens, isPinned } from './state.ts';
 import type { CompactionState, JevAsker, JevQuestions, Message, Role } from './types.ts';
@@ -36,6 +38,8 @@ export interface FoldOptions {
   maxRequestTokens: number;
   /** Applied to the quoted start and end before Jev sees them (secrets). */
   previewFilter?: (text: string) => string;
+  /** Live compaction: only fold standalone rows dated at their original append. */
+  observedAt?: (message: Message) => string | undefined;
 }
 
 export const DEFAULT_FOLD_OPTIONS: FoldOptions = {
@@ -66,6 +70,7 @@ export interface FoldCandidate {
   chars: number;
   /** User prompts after this message. */
   turnsAgo: number;
+  observedAt?: string;
   /** A notification's `<summary>`. */
   label?: string;
   /** A newer notification of the same task id. */
@@ -102,6 +107,32 @@ export function foldFileName(text: string): string {
   return `${hash.toString(16).padStart(8, '0')}-${text.length}.md`;
 }
 
+/** SessionMessage carries no creation time. Record when we first saw an
+ * append, without retaining its body. A second row with identical content
+ * makes the date ambiguous, so neither row is folded. */
+export class FoldDates {
+  private dates = new Map<string, { uuid: string; at?: string }>();
+
+  record(role: Role, text: string, uuid: string, agentId?: string): void {
+    if (text.length < DEFAULT_FOLD_OPTIONS.minChars.monitor) return;
+    const key = `${agentId ?? ''}:${role}:${foldFileName(text)}`;
+    const previous = this.dates.get(key);
+    if (previous?.uuid === uuid) return;
+    if (previous) delete previous.at;
+    else this.dates.set(key, { uuid, at: new Date().toISOString() });
+    if (this.dates.size > 4096) this.dates.delete(this.dates.keys().next().value as string);
+  }
+
+  lookup(message: Message, agentId?: string): string | undefined {
+    return this.dates.get(`${agentId ?? ''}:${message.role}:${foldFileName(message.text)}`)?.at;
+  }
+
+  /** A failed install must not queue the excerpt again. */
+  forget(message: Message, agentId?: string): void {
+    this.dates.delete(`${agentId ?? ''}:${message.role}:${foldFileName(message.text)}`);
+  }
+}
+
 function noticeKind(text: string): FoldKind | undefined {
   if (!text.trimStart().startsWith(NOTICE)) return undefined;
   if (text.includes('<result>')) return 'agent';
@@ -126,7 +157,7 @@ function foldableChars(text: string, kind: FoldKind): number {
  */
 export function collectFoldCandidates(
   messages: readonly Message[],
-  options: Pick<FoldOptions, 'keepTurns' | 'preserveRecentMessages' | 'minChars' | 'headChars'>,
+  options: Pick<FoldOptions, 'keepTurns' | 'preserveRecentMessages' | 'minChars' | 'headChars' | 'observedAt'>,
 ): FoldCandidate[] {
   const prompts: number[] = [];
   const lastOfTask = new Map<string, number>();
@@ -163,6 +194,9 @@ export function collectFoldCandidates(
     const foldable = foldableChars(text, kind);
     if (foldable < options.minChars[kind] || foldable < options.headChars[kind] + MIN_SAVING) return;
     if (index >= cutoff && supersededBy === undefined) return;
+    if (message.toolUses.length || message.toolResults?.length) return;
+    const observedAt = options.observedAt?.(message);
+    if (options.observedAt && !observedAt) return;
     candidates.push({
       id: `m${index}`,
       index,
@@ -170,6 +204,7 @@ export function collectFoldCandidates(
       kind,
       chars: text.length,
       turnsAgo: prompts.length - seen,
+      ...(observedAt ? { observedAt } : {}),
       ...(label ? { label: label.slice(0, 160) } : {}),
       ...(supersededBy !== undefined ? { supersededBy } : {}),
     });
@@ -288,8 +323,10 @@ export function headOf(text: string, chars: number): string {
  * What a folded message reads: the pointer, then its first lines (a notification keeps its
  * envelope; the owner's own message its start and end, `headChars` together).
  */
-export function foldedText(text: string, candidate: Pick<FoldCandidate, 'kind' | 'chars'>, path: string, headChars: number): string {
-  const note = `${FOLD_MARK} ${candidate.chars} chars to save context; the full text is in ${path} — read it there if you need it]`;
+export function foldedText(text: string, candidate: Pick<FoldCandidate, 'kind' | 'chars' | 'observedAt'> & Partial<Pick<FoldCandidate, 'turnsAgo'>>, path: string, headChars: number): string {
+  const when = candidate.observedAt ? `received ${candidate.observedAt}`
+    : candidate.turnsAgo === undefined ? 'time unavailable' : `${candidate.turnsAgo} user prompt(s) ago`;
+  const note = `${FOLD_MARK} ${candidate.chars} chars from an earlier message (${candidate.kind}, ${when}). The full text is in ${path}]`;
   if (candidate.kind !== 'answer' && candidate.kind !== 'paste') {
     // Task id, output file, status and summary stay; the boilerplate note goes; the body folds.
     const envelope = text.replace(/\n?<note>[\s\S]*?<\/note>/, '');
@@ -305,14 +342,13 @@ export function foldedText(text: string, candidate: Pick<FoldCandidate, 'kind' |
 }
 
 /** What the archive file of a folded message holds. */
-export function foldArchiveText(text: string, candidate: Pick<FoldCandidate, 'kind' | 'role' | 'label'>): string {
-  return `# Folded ${candidate.role} message (${KIND_TEXT[candidate.kind]}${candidate.label ? `: ${candidate.label}` : ''})\n\n${text}\n`;
+export function foldArchiveText(text: string, candidate: Pick<FoldCandidate, 'kind' | 'role' | 'label' | 'observedAt'>): string {
+  return `# Folded ${candidate.role} message (${KIND_TEXT[candidate.kind]}${candidate.label ? `: ${candidate.label}` : ''})\n\n${candidate.observedAt ? `Received ${candidate.observedAt}\n\n` : ''}${text}\n`;
 }
 
 /**
- * The messages with every folded candidate that has an archive path replaced
- * by a copy holding its folded text (when that is shorter by a margin); all
- * other messages are the same objects.
+ * A projection for measuring the fold. The live hook sends the changed
+ * rows as a hidden note, never as replacement transcript messages.
  */
 export function applyFolds(
   messages: readonly Message[],
@@ -330,6 +366,33 @@ export function applyFolds(
     if (message.toolResults) folded.toolResults = message.toolResults;
     return folded;
   });
+}
+
+/** Project the hidden note's real size. Kept rows always retain their handle.
+ * A fold that would overshoot the prune cap stays in its original position. */
+export function hiddenFolds(messages: readonly Message[], projected: Message[], budget: number): {
+  kept: Message[]; omitted: Message[]; note: string; saved: number;
+} {
+  const kept: Message[] = [];
+  const omitted: Message[] = [];
+  const excerpts: string[] = [];
+  let saved = 0;
+  for (const [i, message] of messages.entries()) {
+    const folded = projected[i];
+    if (folded && message !== folded) {
+      const excerpt = `${excerpts.length ? '\n\n' : EXCERPTS_HEADER + '\n'}${message.role}: ${folded.text}`;
+      const diff = message.text.length - excerpt.length;
+      if (diff > 0 && saved + diff <= budget) {
+        saved += diff;
+        omitted.push(message);
+        excerpts.push(excerpt);
+        continue;
+      }
+      projected[i] = message;
+    }
+    kept.push(message);
+  }
+  return { kept, omitted, note: excerpts.join(''), saved };
 }
 
 /** Jev's answer on each candidate, compact for the ledger: `kind:keep:chars:turnsAgo`, at most 40. */

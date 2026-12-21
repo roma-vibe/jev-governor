@@ -166,6 +166,8 @@ describe('what the chat already has is not repeated', () => {
     const kept = corpMemoryRecord(mem);
     expect(Object.keys(kept).sort()).toEqual(['consults', 'given', 'lastAt', 'lastTask', 'ownerAt']);
     expect(readCorpMemory(JSON.parse(JSON.stringify(kept)), 's1')).toMatchObject({ given: ['a1a'], consults: 1, lastAt: NOW - H });
+    mem.warned = true;
+    expect(readCorpMemory(corpMemoryRecord(mem), 's1').warned).toBe(true);
     expect(readCorpMemory('garbage', 's1')).toEqual(newCorpMemory('s1'));
   });
 });

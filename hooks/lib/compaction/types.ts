@@ -3,6 +3,7 @@
 // - result previews: Jev sees the start and end of each tool output
 //   (`resultPreviewChars`, 0 = upstream behaviour), not only its length;
 // - `limitPruning`: puts calls back until at most `maxPruneRatio` is removed.
+// - account for image results by count and estimated tokens, without copying media.
 
 export type Role = 'user' | 'assistant';
 
@@ -20,6 +21,8 @@ export interface ToolUse {
 
 /** A tool_result block of a user message. */
 export interface ToolResult {
+  /** Optional engine record, including Read image dimensions. Never send it to Jev. */
+  result?: unknown;
   tool_use_id: string;
   text: string;
   isError?: boolean;
@@ -48,6 +51,7 @@ export interface ToolCall {
   /** Index of the message holding the tool_result block. */
   resultIndex: number;
   resultChars: number;
+  images?: import('./images.ts').ImageSize;
   /** The result's text, for the preview Jev sees. */
   result?: string;
   isError: boolean;
@@ -108,6 +112,8 @@ export interface CompactOptions {
   keepThreshold?: number;
   /** Newest messages never touched (the first message is always kept). Default 6. */
   preserveRecentMessages?: number;
+  /** Budget for intact current-turn observations, including their inputs. */
+  evidenceChars?: number;
   /** Estimated token ceiling for the state. Default 25000. */
   maxStateTokens?: number;
   /** Estimated token ceiling for state plus one batch of questions. Default 30000. */
@@ -124,6 +130,7 @@ export interface ResolvedCompactOptions {
   goal: string;
   keepThreshold: number;
   preserveRecentMessages: number;
+  evidenceChars: number;
   maxStateTokens: number;
   maxRequestTokens: number;
   truncateHeadChars: number;

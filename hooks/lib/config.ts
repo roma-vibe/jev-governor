@@ -16,7 +16,7 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     timeoutMs: 2500,
     subagentTimeoutMs: 8000,
   },
-  models: { standard: 'claude-sonnet-5-5', strong: 'claude-opus-5-5', light: 'claude-haiku-5-5' },
+  models: { standard: 'claude-sonnet-5-6', strong: 'claude-opus-5-6', light: 'claude-haiku-5-5' },
   fable: { enabled: false, advisor: false, model: 'claude-fable-5-2', maxEffort: 'max', helpers: 'routed' },
   router: {
     mainModel: true,
@@ -29,7 +29,7 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     forceUpgradeAt: 0.8,
     downgradeAt: 0.65,
     subagentStrongAt: 0.5,
-    // Haiku 5.5 (2026-10): 20× cheaper than Sonnet 5.5 under a 100K prompt, 4× above, 1M window, effort levels.
+    // Haiku 5.5 (2026-10): 20× cheaper than Sonnet 5.6 under a 100K prompt, 4× above, 1M window, effort levels.
     lightSubagents: 'on',
     lightBelow: 0.25,
     lightMaxSteps: 80,
@@ -73,7 +73,7 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     remapFrom: ['general-purpose'],
     matchAt: 0.6,
     exposeToModel: false,
-    draftModel: 'claude-sonnet-5-5',
+    draftModel: 'claude-sonnet-5-6',
     draftTimeoutMs: 30_000,
     autoMergeHours: 24,
     waitHint: true,
@@ -105,6 +105,7 @@ export const DEFAULT_CONFIG: GovernorConfig = {
     minReductionRatio: 0.25,
     keepThreshold: 0.5,
     preserveRecentMessages: 6,
+    evidenceChars: 24_000,
     truncateHeadChars: 300,
     maxStateTokens: 25_000,
     maxRequestTokens: 30_000,
@@ -238,6 +239,7 @@ export const DEFAULT_CONFIG: GovernorConfig = {
   claimVerify: { enabled: true },
   discipline: { requirements: true, pendingRun: true },
   critic: { enabled: true, at: 0.6, gate: true, model: 'opus' },
+  verification: { enabled: false, standard: 'lean-verification' },
   checkpoint: { enabled: true, afterMinutes: 60, afterSpawns: 20, repeatMinutes: 180, spawnQuietMinutes: 15, awayHours: 12 },
   ownerRules: { enabled: true, maxLines: 5, maxChars: 600, maxAgeHours: 6, maxMessages: 8 },
   loops: { enabled: true, escalate: true, repeatAt: 3, testsAt: 2, window: 8, cycleAt: 4, cooldown: 5 },
@@ -329,6 +331,7 @@ export function resolveConfig(raw: unknown): GovernorConfig {
   const cv = isObject(c.claimVerify) ? c.claimVerify : {};
   const dc = isObject(c.discipline) ? c.discipline : {};
   const cr = isObject(c.critic) ? c.critic : {};
+  const vf = isObject(c.verification) ? c.verification : {};
   const cp =isObject(c.checkpoint) ? c.checkpoint : {};
   const orl = isObject(c.ownerRules) ? c.ownerRules : {};
   const corp = isObject(c.corp) ? c.corp : {};
@@ -445,6 +448,7 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       thresholdMinReduction: num(k.thresholdMinReduction, d.compaction.thresholdMinReduction, 0, 1),
       minReductionRatio: num(k.minReductionRatio, d.compaction.minReductionRatio, 0, 1),
       keepThreshold: num(k.keepThreshold, d.compaction.keepThreshold, 0, 1),
+      evidenceChars: num(k.evidenceChars, d.compaction.evidenceChars, 0, 100_000),
       preserveRecentMessages: num(
         k.preserveRecentMessages,
         d.compaction.preserveRecentMessages,
@@ -594,6 +598,10 @@ export function resolveConfig(raw: unknown): GovernorConfig {
       at: num(cr.at, d.critic.at, 0, 1),
       gate: bool(cr.gate, d.critic.gate),
       model: typeof cr.model === 'string' && /^[\w.:[\]-]{1,80}$/.test(cr.model.trim()) ? cr.model.trim() : d.critic.model,
+    },
+    verification: {
+      enabled: bool(vf.enabled, d.verification.enabled),
+      standard: typeof vf.standard === 'string' && /^[a-z0-9-]{0,80}$/.test(vf.standard.trim()) ? vf.standard.trim() : d.verification.standard,
     },
     checkpoint: {
       enabled: bool(cp.enabled, d.checkpoint.enabled),

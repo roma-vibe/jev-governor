@@ -6,8 +6,11 @@
 // - `fitState` moved to ./fit.ts;
 // - a poll (AskUserQuestion) is pinned like the first and newest messages, and
 //   the goal takes the owner's mid-turn messages too (./owner.ts).
+// - protect handled dialog, current-turn frames and a bounded floor of intact observations;
+// - account for image results by count and estimated tokens, without copying media.
 
-import { carriesQueuedOwnerText, isOwnerTool } from './owner.ts';
+import { images, imageNote } from './images.ts';
+import { carriesQueuedOwnerText, isOwnerTool, isTypedText } from './owner.ts';
 import type { Message, ToolCall, ToolResult } from './types.ts';
 
 export const STATE_CONTEXT =
@@ -46,6 +49,35 @@ export function isPinned(
   return index === 0 || index >= total - preserveRecentMessages;
 }
 
+/** Queued updates and generated reminders continue the same task. */
+export function turnStart(messages: readonly Message[]): number {
+  return messages.findLastIndex(m => m.role === 'user' && !m.toolResults?.length &&
+    isTypedText(m.text) && !carriesQueuedOwnerText(m.text) && !m.text.startsWith('[jev-governor'));
+}
+
+// First observations must survive the *next* prune too. Take them in chronological
+// order so later calls cannot evict them. Count input as well as output against
+// the floor. Long file dumps and failed calls still go to the judge as usual.
+export const DEFAULT_EVIDENCE_CHARS = 24_000;
+
+function reserveEvidence(calls: ToolCall[], start: number, budget: number): void {
+  if (start < 0 || !(budget > 0)) return;
+  for (const call of calls) {
+    if (call.callIndex < start || call.images || call.isError || !call.result?.trim() || call.resultChars > 2048) continue;
+    if (typeof call.input.description !== 'string' || !call.input.description.trim()) continue;
+    if (isOwnerTool(call.tool)) continue;
+    let size: number;
+    try {
+      size = JSON.stringify(call.input).length + call.resultChars;
+    } catch {
+      continue;
+    }
+    if (size > budget) continue;
+    budget -= size;
+    call.pinned = true;
+  }
+}
+
 /**
  * Pairs every tool_use with its tool_result by `tool_use_id`. Calls without a
  * result are not candidates (there is nothing to drop yet). A poll's call is
@@ -54,6 +86,7 @@ export function isPinned(
 export function collectToolCalls(
   messages: readonly Message[],
   preserveRecentMessages: number,
+  evidenceChars = DEFAULT_EVIDENCE_CHARS,
 ): ToolCall[] {
   const results = new Map<string, { index: number; result: ToolResult }>();
   messages.forEach((message, index) => {
@@ -61,11 +94,16 @@ export function collectToolCalls(
       results.set(result.tool_use_id, { index, result });
     }
   });
+  const start = turnStart(messages);
   const calls: ToolCall[] = [];
   messages.forEach((message, callIndex) => {
     for (const tool of message.toolUses) {
       const found = results.get(tool.tool_use_id);
       if (!found) continue;
+      const media = images(found.result);
+      const host = messages[found.index]!;
+      // Rebuilding a handled result returns text alone. A mixed row is indivisible.
+      const mixedMedia = (host.toolResults?.length ?? 0) > 1 && host.toolResults?.some(r => images(r));
       calls.push({
         id: `t${calls.length + 1}`,
         tool_use_id: tool.tool_use_id,
@@ -74,15 +112,21 @@ export function collectToolCalls(
         callIndex,
         resultIndex: found.index,
         resultChars: found.result.text.length,
+        ...(media ? { images: media } : {}),
         result: found.result.text,
         isError: found.result.isError ?? false,
         pinned:
           isOwnerTool(tool.tool) ||
+          ('handle' in message && (message.text.trim().length > 0 || message.toolUses.length > 1)) ||
+          ('handle' in host && carriesQueuedOwnerText(host.text)) ||
+          !!mixedMedia ||
+          (media !== undefined && callIndex >= start) ||
           isPinned(callIndex, messages.length, preserveRecentMessages) ||
           isPinned(found.index, messages.length, preserveRecentMessages),
       });
     }
   });
+  reserveEvidence(calls, start, evidenceChars);
   return calls;
 }
 
@@ -91,11 +135,11 @@ const PREVIEW_MARGIN = 80;
 
 /** Status and size of a result, with its start and end when `previewChars` > 0. */
 export function resultNote(
-  call: Pick<ToolCall, 'isError' | 'resultChars' | 'result'>,
+  call: Pick<ToolCall, 'isError' | 'resultChars' | 'result' | 'images'>,
   previewChars = 0,
   filter?: (text: string) => string,
 ): string {
-  const status = call.isError ? 'error' : 'ok';
+  const status = (call.isError ? 'error' : 'ok') + (call.images ? ', ' + imageNote(call.images) : '');
   const raw = previewChars > 0 ? (call.result ?? '') : '';
   if (!raw.trim()) return `${status}, ${call.resultChars} chars (omitted)`;
   const flat = (text: string): string => (filter ? filter(text) : text).replace(/\s+/g, ' ').trim();

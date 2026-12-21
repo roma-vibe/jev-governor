@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 
+import { modelLabel } from '../../../hooks/lib/providers.ts';
 import {
   api,
   notify,
@@ -13,6 +14,7 @@ import {
 } from '../api.ts';
 import { fmtAgo } from '../format.ts';
 import { t } from '../i18n/index.ts';
+import { store } from '../store.ts';
 import AgentEditor from './AgentEditor.vue';
 import GenerateAgent from './GenerateAgent.vue';
 import Toggle from './Toggle.vue';
@@ -107,7 +109,11 @@ onMounted(async () => {
   }
 });
 
-const tierLabel = { standard: 'Sonnet 5.5', strong: 'Opus 5.5' } as const;
+/** The tiers by the versions chosen in the settings. */
+const tierLabel = computed(() => ({
+  standard: modelLabel(store.config?.models.standard ?? 'claude-sonnet-5-6'),
+  strong: modelLabel(store.config?.models.strong ?? 'claude-opus-5-6'),
+}));
 
 /**
  * Days without a run, counted from the last run (or from creation when there

@@ -56,6 +56,8 @@ const logs: string[] = [];
 let clipboard = '';
 let sessionId = 'old-session';
 let messages: unknown[] = [];
+const hiddenNotes: string[] = [];
+let refuseNote = false;
 const timers: (() => void)[] = [];
 /** The mod's 8-second ticks (drafts, merges): a test runs the last one by hand. */
 const ticks: (() => void)[] = [];
@@ -92,6 +94,7 @@ let corpUp = true;
 let corpRequest = '9f8e5f6a-7b8c-4d9e-bf0a-2b3c4d5e6f7a';
 /** A fixed text the fake consult answers with (default: a short packet). */
 let corpText: string | undefined;
+let corpDegraded = '';
 /** What the fake service answers to `GET /api/corp/areas` (undefined: 404). */
 let areasAnswer: string | undefined;
 const processRuns: string[][] = [];
@@ -186,7 +189,7 @@ const extractCalls: { system?: string; prompt?: string; model?: string }[] = [];
 let dropCalls = false;
 /** `/clear` ends the conversation; false: it returns and changes nothing. */
 let clearWorks = true;
-let sessionModel = 'claude-opus-5-5';
+let sessionModel = 'claude-opus-5-6';
 /** The shell's current folder; the project root stays /work/app. */
 let shellCwd = '/work/app';
 /** The session's project root: the desktop app starts a chat in a spare folder and moves it later. */
@@ -294,7 +297,7 @@ const $ = {
       if (url.startsWith('http://127.0.0.1:9911/')) {
         corpCalls.push(JSON.parse(init.body));
         if (!corpUp) throw new Error('fetch failed: connect ECONNREFUSED 127.0.0.1');
-        return { status: 200, ok: true, text: JSON.stringify({ requestId: corpRequest, status: 'packet', text: corpText ?? `# Work packet ${corpRequest}\nAdvisor says hello.`, facts: [{ id: 'x' }] }) };
+        return { status: 200, ok: true, text: JSON.stringify({ requestId: corpRequest, status: 'packet', degraded: corpDegraded, text: corpText ?? `# Work packet ${corpRequest}\nAdvisor says hello.`, facts: [{ id: 'x' }] }) };
       }
       if (url.startsWith('http://127.0.0.1:87')) return mnemaFake(url, init);
       bodies.push(init.body);
@@ -332,6 +335,11 @@ const $ = {
     root: async () => sessionRoot,
     model: async () => sessionModel,
     messages: async () => messages,
+    append: async ({ message }: { message: { type: 'user'; content: { type: 'text'; text: string }[] } }) => {
+      if (refuseNote) return { deny: 'no' };
+      hiddenNotes.push(message.content[0]!.text);
+      return { message: { ...message, isMeta: true }, uuid: 'note' };
+    },
     turns: async () => sessionTurns,
     usage: async (args?: { breakdown?: string }) => ({
       context: {
@@ -608,9 +616,82 @@ describe('jev-governor hooks against a fake engine', () => {
     expect(lines[1]).toContain('call removed · output archived earlier');
   });
 
-  it('a compaction folds old answers and agent results to their first lines and archives their full text', async () => {
+  it('keeps queued deliveries across compactions when the API read fails and logs no payload', async () => {
+    files.set(`${DATA}/openrouter.key`, 'test-key');
+    await startSession('owner-carry');
+    const history = oldChat().map((m, i) => ({ ...(m as object), handle: `q${i}` }));
+    const answer = { type: 'tool_result', tool_use_id: 'u1', content: LONG };
+    const text = '<system-reminder>\nThe user sent a new message while you were working:\nYou already found the scroll edge.\n</system-reminder>';
+    await emit('session.append', { door: 'tool-result', message: { role: 'user', content: [answer] } });
+    await emit('session.append', { door: 'delivery', origin: { kind: 'unclassified' }, message: { type: 'attachment', name: 'queued_command', role: 'user', content: [{ type: 'text', text }] } });
+    const read = $.session.messages;
+    $.session.messages = async () => { throw new Error('test-only private payload'); };
+    try {
+      // A large independent result can be removed either time.
+      for (let i = 0; i < 2; i++) {
+        const steps = Array.from({ length: 5 }, (_, n) => {
+          const tool_use_id = `other${i}-${n}`;
+          return [
+            { role: 'assistant', text: '', toolUses: [{ tool_use_id, tool: 'Bash', input: { command: 'list' } }] },
+            { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id, text: LONG.repeat(2) }] },
+          ];
+        }).flat();
+        const start = bodies.length;
+        const tail = Array.from({ length: 8 }, () => ({ role: 'assistant', text: 'still checking', toolUses: [] }));
+        const result = await emit('session.compact', { trigger: 'auto', messages: [...history.slice(0, 3), ...steps, ...tail] }, async () => ({ skip: 'core' }));
+        expect(bodies.slice(start).join('')).toContain('You already found the scroll edge.');
+        expect(result.messages).toContain(history[2]);
+      }
+    } finally {
+      $.session.messages = read;
+    }
+    const ledger = [...files.entries()].filter(([p]) => p.endsWith('owner-carry.jsonl')).map(([, t]) => t).join('');
+    expect(ledger).toContain('compaction: session.messages');
+    expect(ledger).not.toContain('test-only private payload');
+    expect(ledger).not.toContain('You already found');
+  });
+
+  it('keeps this turn’s queued correction even when core summarizes away its result', async () => {
+    files.set(`${DATA}/openrouter.key`, 'test-key');
+    await startSession('owner-core');
+    const text = '<system-reminder>\nThe user sent a new message while you were working:\nCheck the earlier probe.\n</system-reminder>';
+    const result = { type: 'tool_result', tool_use_id: 'p', content: 'ok' };
+    await emit('session.append', { door: 'tool-result', message: { role: 'user', content: [result] } });
+    await emit('session.append', { door: 'delivery', message: { type: 'attachment', name: 'queued_command', role: 'user', content: [{ type: 'text', text }] } });
+    const tail = [
+      { role: 'user', text: 'Investigate', toolUses: [], handle: 'prompt' },
+      { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'p', tool: 'Bash', input: {} }], handle: 'call' },
+      { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: 'p', text: 'ok' }], handle: 'r' },
+    ];
+    const summary = [{ role: 'user', text: 'Earlier progress', toolUses: [] }];
+    const before = hiddenNotes.length;
+    const compact = { trigger: 'auto', messages: tail };
+    await emit('session.compact', compact, async () => ({ messages: tail }));
+    expect(hiddenNotes).toHaveLength(before);
+    await emit('session.compact', compact, async () => ({ messages: summary }));
+    expect(hiddenNotes.at(-1)).toContain('Check the earlier probe.');
+    await emit('session.compact', { ...compact, messages: summary }, async () => ({ messages: summary }));
+    expect(hiddenNotes).toHaveLength(before + 2);
+    await startSession('other-chat');
+    await emit('session.compact', compact, async () => ({ messages: summary }));
+    expect(hiddenNotes).toHaveLength(before + 2);
+  });
+
+  it('keeps the handle for old answers when no dated hidden note is possible', async () => {
+    files.set(`${DATA}/openrouter.key`, 'test-key');
+    await startSession('owner-identity');
+    const answer = { role: 'assistant', text: `Fixed the flicker. ${'summary '.repeat(130)}`, toolUses: [], handle: 'old-answer' };
+    const history = [...oldChat().slice(0, 1), answer, ...oldChat().slice(1), ...oldChat().slice(3)];
+    const result = await emit('session.compact', { trigger: 'auto', messages: history }, async () => ({ skip: 'core' }));
+    expect(result.messages).toContain(answer);
+    expect(result.messages.filter((m: { text: string }) => m.text.includes('Fixed the flicker'))).toHaveLength(1);
+  });
+
+  it('folds dated answers and agent reports into a hidden note only on a worthwhile compaction', async () => {
     const config = JSON.parse(files.get(`${DATA}/config.json`)!);
     config.compaction.preserveRecentMessages = 2;
+    config.compaction.maxPruneRatio = 1;
+    files.set(`${DATA}/openrouter.key`, 'test-key');
     files.set(`${DATA}/config.json`, JSON.stringify(config));
     await startSession('fold-session');
     const report = `Отчёт по проекту.\n${'подробность '.repeat(300)}`;
@@ -626,32 +707,70 @@ describe('jev-governor hooks against a fake engine', () => {
       { role: 'user', text: 'И тесты', toolUses: [] },
       { role: 'assistant', text: 'Тесты зелёные.', toolUses: [] },
     ].map((m, i) => ({ ...m, handle: `h${i}` }));
+    const earliest = new Date().toISOString();
+    for (const [i, text] of [report, agent].entries()) {
+      const role = i === 0 ? 'assistant' : 'user';
+      await emit('session.append', { door: i === 0 ? 'response' : 'prompt', uuid: `row-${i}`, message: { role, content: [{ type: 'text', text }] } });
+    }
+    const latest = new Date().toISOString();
+    const start = hiddenNotes.length;
+    const preview = await emit('session.compact', { trigger: 'precompute', messages: history });
+    expect(preview.skip).toBeDefined();
+    const below = await emit('session.compact', {
+      trigger: 'plugin', messages: [...history, { role: 'user', text: 'keep '.repeat(4000), toolUses: [], handle: 'newest' }],
+    });
+    expect(below.skip).toBeDefined();
+    expect(hiddenNotes).toHaveLength(start);
     const result = await emit('session.compact', { trigger: 'manual', messages: history }, async () => ({ skip: 'core' }));
     expect(result.messages).toBeDefined();
-    const [answer, notice] = [result.messages[1].text as string, result.messages[2].text as string];
-    expect(answer.startsWith('[jev-governor folded')).toBe(true);
+    expect(hiddenNotes).toHaveLength(start + 1);
+    const [answer, notice] = hiddenNotes[start]!.split('\n\nuser: ');
+    expect(answer).toContain('assistant: [jev-governor folded');
+    expect(answer).toContain('earlier message');
+    const when = /received ([^)]+)/.exec(answer!)![1]!;
+    expect(when >= earliest && when <= latest).toBe(true);
     expect(answer).toContain('Отчёт по проекту.');
-    expect(answer.length).toBeLessThan(600);
+    expect(answer!.length).toBeLessThan(660);
     expect(notice).toContain('<task-id>ag1</task-id>');
     expect(notice).toMatch(/<result>\[jev-governor folded \d+ chars/);
-    const path = /full text is in (\S+)/.exec(answer)![1]!;
+    const path = /full text is in (.+?)\]/.exec(answer!)![1]!;
     expect(path.startsWith(`${DATA}/outputs/fold-session/folded/`)).toBe(true);
     expect(files.get(path)).toContain(report);
     // The newest turns and the first prompt are left as they were.
     expect(result.messages[0]).toBe(history[0]);
-    expect(result.messages.slice(3).map((m: any) => m.text)).toEqual(history.slice(3).map((m) => m.text));
+    expect(result.messages.slice(1)).toEqual(history.slice(3));
+    expect(JSON.stringify(result.messages)).not.toContain('jev-governor folded');
     const entry = [...files.entries()]
       .filter(([p]) => p.endsWith('fold-session.jsonl'))
       .flatMap(([, t]) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l)))
-      .find((e) => e.kind === 'compact');
+      .find((e) => e.kind === 'compact' && !e.compaction.fallback);
     expect(entry.compaction.folded).toMatchObject({ candidates: 2, folded: 2, byKind: { answer: 1, agent: 1 } });
     expect(entry.compaction.ratio).toBeGreaterThan(0.8);
     expect(entry.text).toContain('2 old message(s) folded');
 
     // A second compaction leaves folded text alone.
     const again = (result.messages as any[]).map((m, i) => ({ ...m, handle: m.handle ?? `r${i}` }));
-    const second = await emit('session.compact', { trigger: 'manual', messages: again }, async () => ({ skip: 'core' }));
-    expect(second.messages?.[1]?.text ?? again[1].text).toBe(answer);
+    await emit('session.compact', { trigger: 'manual', messages: again }, async () => ({ skip: 'core' }));
+    // Even if install failed and the original rows came back, do not send the old reply again.
+    await emit('session.compact', { trigger: 'manual', messages: history }, async () => ({ skip: 'core' }));
+    expect(hiddenNotes).toHaveLength(start + 1);
+  });
+
+  it('retains the original row and still prunes tools when a hidden note is refused', async () => {
+    files.set(`${DATA}/openrouter.key`, 'test-key');
+    await startSession('fold-denied');
+    const answer = { role: 'assistant', text: 'Old findings. '.repeat(115), toolUses: [], handle: 'reply' };
+    await emit('session.append', { door: 'response', uuid: 'reply', message: { role: 'assistant', content: [{ type: 'text', text: answer.text }] } });
+    const history = [...oldChat().slice(0, 1), answer, ...oldChat().slice(1), ...oldChat().slice(3)];
+    refuseNote = true;
+    try {
+      const result = await emit('session.compact', { trigger: 'auto', messages: history }, async () => ({ skip: 'core' }));
+      expect(result.messages).toContain(answer);
+      const ledger = [...files.entries()].find(([path]) => path.endsWith('fold-denied.jsonl'))?.[1];
+      expect(ledger).toContain('hidden note refused');
+    } finally {
+      refuseNote = false;
+    }
   });
 
   it('the auto-compaction window: set for the process, a value of yours kept, compactions in subagents priced as ours', async () => {
@@ -802,7 +921,7 @@ describe('jev-governor hooks against a fake engine', () => {
     await turn('r6', 'теперь обнови документацию');
     expect(statuses.at(-1), statuses.join(' | ')).toMatch(/^jev ▸/);
 
-    sessionModel = 'claude-sonnet-5-5';
+    sessionModel = 'claude-sonnet-5-6';
     await turn('r7', 'проверь ещё раз сборку проекта');
     expect(ledgerText()).toContain('"kind":"override"');
     // The person's /model holds through the bare follow-ups after it (it used to snap back).
@@ -810,11 +929,11 @@ describe('jev-governor hooks against a fake engine', () => {
     await turn('r9', 'да');
     const turns = ledgerText().split('\n').filter((l) => l.includes('"kind":"turn"')).map((l) => JSON.parse(l));
     const after = turns.slice(-3);
-    expect(after.map((t) => t.model)).toEqual(['claude-sonnet-5-5', 'claude-sonnet-5-5', 'claude-sonnet-5-5']);
+    expect(after.map((t) => t.model)).toEqual(['claude-sonnet-5-6', 'claude-sonnet-5-6', 'claude-sonnet-5-6']);
     // The /model turn is logged as the switch it is (its cache was rewritten).
-    expect(after[0].prevModel).toBe('claude-opus-5-5');
+    expect(after[0].prevModel).toBe('claude-opus-5-6');
     expect(after[0].switched).toBe(true);
-    sessionModel = 'claude-opus-5-5';
+    sessionModel = 'claude-opus-5-6';
   });
 
   it('while Jev is down, a turn keeps the previous decision instead of the session\'s own model', async () => {
@@ -839,9 +958,9 @@ describe('jev-governor hooks against a fake engine', () => {
     try {
       // A session's first request is a task turn (opus, lib/taskturn.ts): a greeting comes first.
       await turn('d0', 'привет');
-      expect(await turn('d1', 'переименуй переменную в одном файле')).toBe('claude-sonnet-5-5');
+      expect(await turn('d1', 'переименуй переменную в одном файле')).toBe('claude-sonnet-5-6');
       jevDown = true;
-      expect(await turn('d2', 'теперь ещё раз проверь линтер')).toBe('claude-sonnet-5-5');
+      expect(await turn('d2', 'теперь ещё раз проверь линтер')).toBe('claude-sonnet-5-6');
     } finally {
       jevDown = false;
       jevTier = tierBefore;
@@ -872,15 +991,15 @@ describe('jev-governor hooks against a fake engine', () => {
     contextTokens = 40_000;
     const spec = `Task: in \`services/corp/src/pipeline/text.rs\` align the \`Critique\` rule with the one in \`services/corp/src/mcp.rs\`. ${'Keep every requirement the rule has now. '.repeat(10)}Extend the rule's test with the new phrases.`;
     try {
-      expect(await turn('tt1', spec, 'sdk')).toEqual({ model: 'claude-opus-5-5', effort: 'high' });
+      expect(await turn('tt1', spec, 'sdk')).toEqual({ model: 'claude-opus-5-6', effort: 'high' });
       const notice = '<task-notification><status>completed</status><summary>cargo test done</summary></task-notification>';
-      expect((await turn('tt2', notice, 'task-notification')).model).toBe('claude-opus-5-5');
+      expect((await turn('tt2', notice, 'task-notification')).model).toBe('claude-opus-5-6');
       const rows = [...files.entries()].filter(([p]) => p.endsWith('task-turn-session.jsonl')).flatMap(([, t]) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l)));
       const reasons = rows.filter((r) => r.kind === 'turn').map((r) => (r.reasons as string[]).join('; '));
       expect(reasons[0]).toContain('task turn (first request');
       expect(reasons[1]).toContain('kept opus: task in progress (');
       // Thanks ends the task: the cost model may move the chat down again.
-      expect((await turn('tt3', 'спасибо', 'sdk')).model).toBe('claude-sonnet-5-5');
+      expect((await turn('tt3', 'спасибо', 'sdk')).model).toBe('claude-sonnet-5-6');
     } finally {
       jevTier = tierBefore;
       jevEffortScore = scoreBefore;
@@ -1153,7 +1272,7 @@ describe('jev-governor hooks against a fake engine', () => {
     messages = oldChat();
     jevDown = true;
     try {
-      expect(await turn('f1', 'проверь всё, что мы сделали, и реши, что дальше')).toEqual({ model: 'claude-opus-5-5', effort: 'high' });
+      expect(await turn('f1', 'проверь всё, что мы сделали, и реши, что дальше')).toEqual({ model: 'claude-opus-5-6', effort: 'high' });
     } finally {
       jevDown = false;
     }
@@ -1181,7 +1300,7 @@ describe('jev-governor hooks against a fake engine', () => {
     try {
       const result = await emit(
         'agent.spawn',
-        { subagentType: 'general-purpose', description: 'Build skeleton', prompt: 'Review the laravel skeleton end to end.', parentModel: 'claude-opus-5-5' },
+        { subagentType: 'general-purpose', description: 'Build skeleton', prompt: 'Review the laravel skeleton end to end.', parentModel: 'claude-opus-5-6' },
         async (x: any) => {
           spawned = x;
           return { agentId: 'sub-1', model: x.model ?? x.parentModel };
@@ -1195,7 +1314,7 @@ describe('jev-governor hooks against a fake engine', () => {
     expect(spawned.prompt.startsWith('Review the laravel skeleton end to end.')).toBe(true);
     expect(spawned.prompt).toContain('<cache-note>');
     let effort = '';
-    const step = handlers.get('turn.step')![0]!($, { turnId: 't-sub', agentId: 'sub-1', model: 'claude-opus-5-5', effort: 'xhigh' }, async function* (x: any) {
+    const step = handlers.get('turn.step')![0]!($, { turnId: 't-sub', agentId: 'sub-1', model: 'claude-opus-5-6', effort: 'xhigh' }, async function* (x: any) {
       effort = x.effort;
       yield x;
     });
@@ -1214,7 +1333,7 @@ describe('jev-governor hooks against a fake engine', () => {
       let spawned: any;
       await emit(
         'agent.spawn',
-        { subagentType: 'general-purpose', description, prompt: 'Look up the public API of the service and list the endpoints.', parentModel: 'claude-opus-5-5' },
+        { subagentType: 'general-purpose', description, prompt: 'Look up the public API of the service and list the endpoints.', parentModel: 'claude-opus-5-6' },
         async (x: any) => {
           spawned = x;
           return { agentId: `sub-${description}`, model: x.model ?? x.parentModel };
@@ -1223,7 +1342,7 @@ describe('jev-governor hooks against a fake engine', () => {
       return spawned;
     };
     try {
-      expect((await spawn('Research FLUX API')).model).toBe('claude-sonnet-5-5');
+      expect((await spawn('Research FLUX API')).model).toBe('claude-sonnet-5-6');
       expect((await spawn('#4 AI providers connectors')).model).toBeUndefined();
     } finally {
       jevDown = false;
@@ -1256,7 +1375,7 @@ describe('jev-governor hooks against a fake engine', () => {
       let spawned: any;
       await emit(
         'agent.spawn',
-        { subagentType: 'Explore', description: 'Find the config files', prompt: 'List where the config is read.', parentModel: 'claude-opus-5-5' },
+        { subagentType: 'Explore', description: 'Find the config files', prompt: 'List where the config is read.', parentModel: 'claude-opus-5-6' },
         async (x: any) => {
           spawned = x;
           return { agentId: 'light-1', model: x.model ?? x.parentModel };
@@ -1268,12 +1387,12 @@ describe('jev-governor hooks against a fake engine', () => {
       await step('light-1');
       await step('light-1');
       const up = await step('light-1');
-      expect(up.model).toBe('claude-sonnet-5-5');
+      expect(up.model).toBe('claude-sonnet-5-6');
       expect(up.effort).not.toBe('xhigh');
       const entries = ledgerOf('light-session');
       expect(entries.find((e) => e.kind === 'subagent')).toMatchObject({ light: true, lightApplied: true, model: 'claude-haiku-5-5' });
       expect(entries.find((e) => e.kind === 'light-up')?.reasons.join(' ')).toContain('moved to the standard model');
-      expect((await step('light-1')).model).toBe('claude-sonnet-5-5');
+      expect((await step('light-1')).model).toBe('claude-sonnet-5-6');
 
       // Shadow: the same task is only recorded; nothing changes.
       const shadow = JSON.parse(files.get(`${DATA}/config.json`)!);
@@ -1283,13 +1402,13 @@ describe('jev-governor hooks against a fake engine', () => {
       let seenShadow: any;
       await emit(
         'agent.spawn',
-        { subagentType: 'Explore', description: 'Find the test files', prompt: 'List where the tests are.', parentModel: 'claude-opus-5-5' },
+        { subagentType: 'Explore', description: 'Find the test files', prompt: 'List where the tests are.', parentModel: 'claude-opus-5-6' },
         async (x: any) => {
           seenShadow = x;
           return { agentId: 'light-2', model: x.model ?? x.parentModel };
         },
       );
-      expect(seenShadow.model).toBe('claude-sonnet-5-5');
+      expect(seenShadow.model).toBe('claude-sonnet-5-6');
       const recorded = ledgerOf('light-session').filter((e) => e.kind === 'subagent').at(-1)!;
       expect(recorded).toMatchObject({ light: true, lightApplied: false });
     } finally {
@@ -1303,7 +1422,7 @@ describe('jev-governor hooks against a fake engine', () => {
     jevTier = 'standard';
     const step = async (turnId: string): Promise<{ model: string; effort: unknown }> => {
       let seen = { model: '', effort: undefined as unknown };
-      const it = handlers.get('turn.step')![0]!($, { turnId, model: 'claude-opus-5-5', effort: 'xhigh' }, async function* (x: any) {
+      const it = handlers.get('turn.step')![0]!($, { turnId, model: 'claude-opus-5-6', effort: 'xhigh' }, async function* (x: any) {
         seen = { model: x.model, effort: x.effort };
         yield x;
       });
@@ -1319,7 +1438,7 @@ describe('jev-governor hooks against a fake engine', () => {
       await emit('turn.start', { turnId: 'off-1', text: 'Объясни, как работает кэш' });
       expect(bodies.length).toBe(before);
       // Nothing is changed: the engine's own model and effort go through.
-      expect(await step('off-1')).toEqual({ model: 'claude-opus-5-5', effort: 'xhigh' });
+      expect(await step('off-1')).toEqual({ model: 'claude-opus-5-6', effort: 'xhigh' });
       expect((await emit('command.run', { command: 'jevg', args: 'status' }, async () => ({ text: '' }))).text).toContain('OFF in this chat');
 
       // Another chat is not affected; coming back to this one finds it still off.
@@ -1431,7 +1550,7 @@ describe('jev-governor hooks against a fake engine', () => {
     }
     expect(await call({ action: 'list' })).not.toContain('Has recipes');
 
-    const step = handlers.get('turn.step')![0]!($, { turnId: 'mcp1', model: 'claude-opus-5-5' }, async function* () {
+    const step = handlers.get('turn.step')![0]!($, { turnId: 'mcp1', model: 'claude-opus-5-6' }, async function* () {
       return undefined;
     }) as AsyncGenerator;
     for await (const _ of step);
@@ -1462,7 +1581,7 @@ describe('jev-governor hooks against a fake engine', () => {
     await emit('tool.call', { tool: 'Artifact', tool_use_id: 'a1' }, async () => ({}));
     await until(() => (store.get('tool-use') as { last?: Record<string, number> } | undefined)?.last?.Artifact !== undefined);
     expect((await describe('Artifact', long)).isDeferred).toBe(true);
-    const step = handlers.get('turn.step')![0]!($, { turnId: 'tt1', model: 'claude-opus-5-5' }, async function* () {
+    const step = handlers.get('turn.step')![0]!($, { turnId: 'tt1', model: 'claude-opus-5-6' }, async function* () {
       return undefined;
     }) as AsyncGenerator;
     for await (const _ of step);
@@ -1498,8 +1617,8 @@ describe('jev-governor hooks against a fake engine', () => {
     const spawn = (description: string, agentId: string) =>
       emit(
         'agent.spawn',
-        { subagentType: 'general-purpose', description, prompt: `${description}: grade packet /tmp/p.md into /tmp/out.json`, parentModel: 'claude-opus-5-5' },
-        async (x: { prompt: string }) => ({ agentId, model: 'claude-opus-5-5', prompt: x.prompt }),
+        { subagentType: 'general-purpose', description, prompt: `${description}: grade packet /tmp/p.md into /tmp/out.json`, parentModel: 'claude-opus-5-6' },
+        async (x: { prompt: string }) => ({ agentId, model: 'claude-opus-5-6', prompt: x.prompt }),
       );
     jevAgentPick = 'packet-grader';
     drafts = 0;
@@ -1539,7 +1658,7 @@ describe('jev-governor hooks against a fake engine', () => {
       let seen: any;
       const result = await emit(
         'agent.spawn',
-        { subagentType: 'general-purpose', description, prompt: `Do: ${description}`, parentModel: 'claude-opus-5-5', ...(model ? { model } : {}) },
+        { subagentType: 'general-purpose', description, prompt: `Do: ${description}`, parentModel: 'claude-opus-5-6', ...(model ? { model } : {}) },
         async (x: any) => {
           seen = x;
           return { agentId: `a-${description}`, model: x.model ?? x.parentModel };
@@ -1549,7 +1668,7 @@ describe('jev-governor hooks against a fake engine', () => {
     };
     // Explicit: kept, though the router would choose another.
     jevTier = 'standard';
-    expect((await spawn('Explicit one', 'claude-opus-5-5')).seen.model).toBe('claude-opus-5-5');
+    expect((await spawn('Explicit one', 'claude-opus-5-6')).seen.model).toBe('claude-opus-5-6');
     expect((await spawn('Explicit two', 'claude-haiku-5-5')).seen.model).toBe('claude-haiku-5-5');
     // Setup asked for in the person's words: the first spawn is held.
     await emit('prompt.submit', { text: 'Давай настроим агентов для этой задачи' });
@@ -1595,7 +1714,7 @@ describe('jev-governor hooks against a fake engine', () => {
       let seen: any;
       const result = await emit(
         'agent.spawn',
-        { subagentType: 'general-purpose', description, prompt: `Do: ${description}`, parentModel: 'claude-opus-5-5', ...(model ? { model } : {}) },
+        { subagentType: 'general-purpose', description, prompt: `Do: ${description}`, parentModel: 'claude-opus-5-6', ...(model ? { model } : {}) },
         async (x: any) => {
           seen = x;
           return { agentId: `f-${description}`, model: x.model ?? x.parentModel };
@@ -1623,9 +1742,9 @@ describe('jev-governor hooks against a fake engine', () => {
       expect(await turn('f2', 'найди причину гонки в планировщике задач')).toEqual({ model: 'claude-fable-5-2', effort: 'xhigh' });
       expect(ledgerOf('fable-session').filter((e) => e.kind === 'turn').at(-1)!.switched).toBe(false);
       // /model in the chat does not move it.
-      sessionModel = 'claude-sonnet-5-5';
+      sessionModel = 'claude-sonnet-5-6';
       expect((await turn('f3', 'добавь проверку входных данных в обработчик')).model).toBe('claude-fable-5-2');
-      sessionModel = 'claude-opus-5-5';
+      sessionModel = 'claude-opus-5-6';
       // Jev down: still Fable, with the previous effort.
       jevDown = true;
       expect(await turn('f4', 'теперь ещё раз проверь линтер')).toEqual({ model: 'claude-fable-5-2', effort: 'xhigh' });
@@ -1635,12 +1754,12 @@ describe('jev-governor hooks against a fake engine', () => {
       const plainSpawn = await spawn('Rename the helper');
       expect(plainSpawn.seen.model).toBe('claude-fable-5-2');
       expect((await spawn('Summarize the README', 'claude-haiku-5-5')).seen.model).toBe('claude-fable-5-2');
-      expect(await step({ turnId: 'f5', agentId: plainSpawn.result.agentId, model: 'claude-opus-5-5', effort: 'xhigh' })).toEqual({ model: 'claude-fable-5-2', effort: 'medium' });
+      expect(await step({ turnId: 'f5', agentId: plainSpawn.result.agentId, model: 'claude-opus-5-6', effort: 'xhigh' })).toEqual({ model: 'claude-fable-5-2', effort: 'medium' });
       const sub = ledgerOf('fable-session').filter((e) => e.kind === 'subagent').at(-1)!;
       expect(sub).toMatchObject({ model: 'claude-fable-5-2', effort: 'medium' });
       expect(sub.light).toBeUndefined();
       // A subagent the mod did not route (a fork) follows its parent onto Fable.
-      expect((await step({ turnId: 'f6', agentId: 'fork-1', model: 'claude-opus-5-5', effort: 'high' })).model).toBe('claude-fable-5-2');
+      expect((await step({ turnId: 'f6', agentId: 'fork-1', model: 'claude-opus-5-6', effort: 'high' })).model).toBe('claude-fable-5-2');
       // The mode's maximum effort: Jev's choice and the own effort of a step nobody routed stop at it.
       config.fable.maxEffort = 'high';
       files.set(`${DATA}/config.json`, JSON.stringify(config));
@@ -1648,21 +1767,21 @@ describe('jev-governor hooks against a fake engine', () => {
       jevEffortScore = 4;
       expect(await turn('f6a', 'разберись с утечкой памяти в воркере очереди')).toEqual({ model: 'claude-fable-5-2', effort: 'high' });
       expect(ledgerOf('fable-session').filter((e) => e.kind === 'turn').at(-1)!.effort).toBe('high');
-      expect(await step({ turnId: 'f6b', agentId: 'fork-2', model: 'claude-opus-5-5', effort: 'max' })).toEqual({ model: 'claude-fable-5-2', effort: 'high' });
-      expect((await step({ turnId: 'f6c', agentId: 'fork-2', model: 'claude-opus-5-5', effort: 'medium' })).effort).toBe('medium');
+      expect(await step({ turnId: 'f6b', agentId: 'fork-2', model: 'claude-opus-5-6', effort: 'max' })).toEqual({ model: 'claude-fable-5-2', effort: 'high' });
+      expect((await step({ turnId: 'f6c', agentId: 'fork-2', model: 'claude-opus-5-6', effort: 'medium' })).effort).toBe('medium');
       // Agent setup has nothing to choose between: no spawn is held.
       await emit('prompt.submit', { text: 'Давай настроим агентов для этой задачи' });
       expect((await spawn('Write the tests')).result.deny).toBeUndefined();
       // Shadow mode records what would be done and changes nothing.
       files.set(`${DATA}/config.json`, JSON.stringify({ ...config, mode: 'shadow' }));
       await emit('command.run', { command: 'jevg', args: 'reload' }, async () => ({ text: '' }));
-      expect((await turn('f7', 'обнови зависимости в одном пакете')).model).toBe('claude-opus-5-5');
+      expect((await turn('f7', 'обнови зависимости в одном пакете')).model).toBe('claude-opus-5-6');
       expect(ledgerOf('fable-session').filter((e) => e.kind === 'turn').at(-1)!).toMatchObject({ model: 'claude-fable-5-2', applied: false });
     } finally {
       jevDown = false;
       jevTier = tierBefore;
       jevEffortScore = scoreBefore;
-      sessionModel = 'claude-opus-5-5';
+      sessionModel = 'claude-opus-5-6';
       files.set(`${DATA}/config.json`, before);
     }
     // Off again: the tiers are back.
@@ -1672,7 +1791,7 @@ describe('jev-governor hooks against a fake engine', () => {
       await startSession('fable-off-session');
       // A session's first request is a task turn (opus, lib/taskturn.ts): a greeting comes first.
       await turn('f8a', 'привет');
-      expect((await turn('f8', 'переименуй переменную в одном файле')).model).toBe('claude-sonnet-5-5');
+      expect((await turn('f8', 'переименуй переменную в одном файле')).model).toBe('claude-sonnet-5-6');
     } finally {
       jevTier = tierBefore;
       contextTokens = 412_000;
@@ -1726,21 +1845,21 @@ describe('jev-governor hooks against a fake engine', () => {
       jevEffortScore = 1;
       bodies.length = 0;
       const helper = await spawn('Rename the helper');
-      expect(helper.seen.model).toBe('claude-sonnet-5-5');
+      expect(helper.seen.model).toBe('claude-sonnet-5-6');
       const asked = bodies.flatMap((b) => Object.keys((JSON.parse(b) as { questions?: Record<string, unknown> }).questions ?? {}));
       expect(asked.some((name) => name.startsWith('tier_'))).toBe(true);
-      expect(await step({ turnId: 'h2', agentId: helper.result.agentId, model: 'claude-sonnet-5-5', effort: 'xhigh' })).toEqual({ model: 'claude-sonnet-5-5', effort: 'medium' });
+      expect(await step({ turnId: 'h2', agentId: helper.result.agentId, model: 'claude-sonnet-5-6', effort: 'xhigh' })).toEqual({ model: 'claude-sonnet-5-6', effort: 'medium' });
       const sub = ledgerOf('fable-helpers').filter((e) => e.kind === 'subagent').at(-1)!;
-      expect(sub).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'medium' });
+      expect(sub).toMatchObject({ model: 'claude-sonnet-5-6', effort: 'medium' });
       expect(sub.reasons.join(' ')).toContain('helpers routed');
       // A hard one goes to the strong model.
       jevTier = 'strong';
-      expect((await spawn('Find the race in the scheduler')).seen.model).toBe('claude-opus-5-5');
+      expect((await spawn('Find the race in the scheduler')).seen.model).toBe('claude-opus-5-6');
       // A model the call names is kept.
       jevTier = 'standard';
       expect((await spawn('Summarize the README', 'claude-haiku-5-5')).seen.model).toBe('claude-haiku-5-5');
       // A fork (and any loop the mod never saw spawned) follows the main chat onto Fable.
-      expect((await step({ turnId: 'h3', agentId: 'fork-r1', model: 'claude-opus-5-5', effort: 'high' })).model).toBe('claude-fable-5-2');
+      expect((await step({ turnId: 'h3', agentId: 'fork-r1', model: 'claude-opus-5-6', effort: 'high' })).model).toBe('claude-fable-5-2');
       // The mode's maximum effort holds for helpers too.
       config.fable.maxEffort = 'high';
       files.set(`${DATA}/config.json`, JSON.stringify(config));
@@ -1748,8 +1867,8 @@ describe('jev-governor hooks against a fake engine', () => {
       jevTier = 'strong';
       jevEffortScore = 4;
       const hard = await spawn('Untangle the queue worker leak');
-      expect(hard.seen.model).toBe('claude-opus-5-5');
-      expect(await step({ turnId: 'h4', agentId: hard.result.agentId, model: 'claude-opus-5-5', effort: 'max' })).toEqual({ model: 'claude-opus-5-5', effort: 'high' });
+      expect(hard.seen.model).toBe('claude-opus-5-6');
+      expect(await step({ turnId: 'h4', agentId: hard.result.agentId, model: 'claude-opus-5-6', effort: 'max' })).toEqual({ model: 'claude-opus-5-6', effort: 'high' });
       // /jevg status says the helpers are routed.
       expect((await emit('command.run', { command: 'jevg', args: 'status' }, async () => ({ text: '' }))).text).toContain('helpers routed');
     } finally {
@@ -1864,8 +1983,8 @@ describe('jev-governor hooks against a fake engine', () => {
     const spawn = (description: string, agentId: string) =>
       emit(
         'agent.spawn',
-        { subagentType: 'general-purpose', description, prompt: `${description}: grade packet /tmp/p.md into /tmp/out.json`, parentModel: 'claude-opus-5-5' },
-        async (x: { prompt: string }) => ({ agentId, model: 'claude-opus-5-5', prompt: x.prompt }),
+        { subagentType: 'general-purpose', description, prompt: `${description}: grade packet /tmp/p.md into /tmp/out.json`, parentModel: 'claude-opus-5-6' },
+        async (x: { prompt: string }) => ({ agentId, model: 'claude-opus-5-6', prompt: x.prompt }),
       );
     for (const name of [...files.keys()].filter((p) => p.startsWith(`${DATA}/agents/`))) files.delete(name);
     const base = { prompt: 'You grade packets.', skills: [], tier: 'auto', effort: 'auto', enabled: true, origin: 'auto', uses: 1, lastUsedAt: new Date().toISOString(), createdAt: '2026-10-07T00:00:00Z', updatedAt: '2026-10-07T00:00:00Z' };
@@ -1915,7 +2034,7 @@ describe('jev-governor hooks against a fake engine', () => {
     await startSession('usage-session');
     messages = oldChat();
     await emit('turn.start', { turnId: 'u1', text: 'почини падающий тест в модуле оплаты' });
-    const stepUsage = (cacheRead: number) => ({ model: 'claude-opus-5-5', input_tokens: 2, output_tokens: 100, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: 1_000 });
+    const stepUsage = (cacheRead: number) => ({ model: 'claude-opus-5-6', input_tokens: 2, output_tokens: 100, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: 1_000 });
     for (const [i, read] of [200_000, 240_000, 80_000].entries()) {
       const step = handlers.get('turn.step')![0]!($, { turnId: 'u1', index: i, model: sessionModel, effort: 'xhigh' }, async function* (x: any) {
         yield x;
@@ -1931,7 +2050,7 @@ describe('jev-governor hooks against a fake engine', () => {
     const usage = entries.filter((e) => e.kind === 'usage');
     expect(usage).toHaveLength(1);
     expect(usage[0].usage).toEqual({
-      model: 'claude-opus-5-5',
+      model: 'claude-opus-5-6',
       input: 6,
       output: 300,
       cacheRead: 520_000,
@@ -2569,6 +2688,8 @@ describe('jev-governor hooks against a fake engine', () => {
 
       setCorp({ enabled: true, url: 'http://127.0.0.1:9911' });
       try {
+        const notices = () => logs.filter(l => l.includes('jev-governor: Corporation')).length;
+        const before = notices();
         await startSession('corp-on');
         sessionTurns = 0;
         const result = await emit('prompt.submit', { text: 'почини падающую проверку в модуле оплаты' });
@@ -2588,9 +2709,13 @@ describe('jev-governor hooks against a fake engine', () => {
         expect(corpCalls).toHaveLength(1);
 
         corpUp = false;
+        expect(notices()).toBe(before);
         await startSession('corp-away');
         sessionTurns = 0;
         expect((await emit('prompt.submit', { text: 'почини падающую проверку в модуле оплаты' })).context).toHaveLength(1);
+        expect(notices()).toBe(before + 1);
+        expect(ledgerOf('corp-away').find(e => e.memory?.action === 'corp')?.memory)
+          .toMatchObject({ ok: false, status: 'unavailable' });
       } finally {
         corpUp = true;
         setCorp({ enabled: false });
@@ -2621,6 +2746,9 @@ describe('jev-governor hooks against a fake engine', () => {
         'Some advice about the task.',
       ].join('\n');
       try {
+        const notices = () => logs.filter(l => l.includes('jev-governor: Corporation')).length;
+        const before = notices();
+        corpDegraded = 'model provider 401';
         await startSession('corp-later');
         sessionTurns = 0;
         corpCalls.length = 0;
@@ -2628,7 +2756,9 @@ describe('jev-governor hooks against a fake engine', () => {
         expect(corpCalls).toHaveLength(1);
         expect(first.context[1]).toContain('do not call `consult` again');
         expect(first.context[1]).toContain('[f:rule-aaa111]');
-        expect(rows('corp-later')[0]).toMatchObject({ consulted: true, why: 'first', ok: true });
+        expect(rows('corp-later')[0]).toMatchObject({ consulted: true, why: 'first', ok: true, status: 'packet', degraded: 'model provider 401' });
+        expect(notices()).toBe(before + 1);
+        expect(first.context[1]).toContain('degraded');
 
         // Thanks, a status question and a short follow-up: skipped, with the reason in the journal.
         expect((await emit('prompt.submit', { text: 'спасибо' })).context).toBeUndefined();
@@ -2661,9 +2791,12 @@ describe('jev-governor hooks against a fake engine', () => {
         const dead = await emit('prompt.submit', { text: third });
         expect(dead.context).toBeUndefined();
         expect(rows('corp-later').at(-1)).toMatchObject({ consulted: true, why: 'new-task', ok: false });
+        expect(notices()).toBe(before + 1);
+        expect(store.get('corp-state:corp-later')).toMatchObject({ warned: true });
       } finally {
         corpUp = true;
         corpText = undefined;
+        corpDegraded = '';
         setCorp({ enabled: false });
       }
     });
@@ -2697,7 +2830,7 @@ describe('jev-governor hooks against a fake engine', () => {
         const cfg = JSON.parse(files.get(`${DATA}/config.json`)!);
         files.set(`${DATA}/config.json`, JSON.stringify({ ...cfg, corp }));
       };
-      const usage = { model: 'claude-opus-5-5', input_tokens: 5, output_tokens: 200, cache_read_input_tokens: 10_000, cache_creation_input_tokens: 500 };
+      const usage = { model: 'claude-opus-5-6', input_tokens: 5, output_tokens: 200, cache_read_input_tokens: 10_000, cache_creation_input_tokens: 500 };
       const done = (turnId: string, agentId?: string): Promise<unknown> =>
         emit('turn.complete', { turnId, ...(agentId ? { agentId } : {}), answer: 'ok', reason: 'answer', isAborted: false, durationMs: 1, usage }, async () => ({ text: '' }));
       const task = (session: string, text: string): Promise<unknown> => {
@@ -2722,7 +2855,7 @@ describe('jev-governor hooks against a fake engine', () => {
         corpRequest = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
         await task('reqs-a', 'почини падающую проверку в модуле оплаты');
         await begin('reqs-a1', 'почини падающую проверку в модуле оплаты');
-        await emit('agent.spawn', { subagentType: 'general-purpose', description: 'Fix retries', prompt: 'Fix the payment retry schedule in src/pay/retry.ts.', parentModel: 'claude-opus-5-5' }, async (x: any) => ({
+        await emit('agent.spawn', { subagentType: 'general-purpose', description: 'Fix retries', prompt: 'Fix the payment retry schedule in src/pay/retry.ts.', parentModel: 'claude-opus-5-6' }, async (x: any) => ({
           agentId: 'reqs-sub',
           model: x.model ?? x.parentModel,
         }));
@@ -2920,7 +3053,7 @@ describe('jev-governor hooks against a fake engine', () => {
           jevTier = 'standard';
           const prompt = `Find where payment retries are scheduled and how the backoff is chosen. ${'Look through the services and the queue workers. '.repeat(5)}`;
           let spawned: any;
-          await emit('agent.spawn', { subagentType: 'Explore', description: 'Find payment retries', prompt, parentModel: 'claude-opus-5-5' }, async (x: any) => {
+          await emit('agent.spawn', { subagentType: 'Explore', description: 'Find payment retries', prompt, parentModel: 'claude-opus-5-6' }, async (x: any) => {
             spawned = x;
             return { agentId: 'corp-skipped-1', model: x.model ?? x.parentModel };
           });
@@ -3493,7 +3626,7 @@ describe('jev-governor hooks against a fake engine', () => {
       let spawned: any;
       const prompt = `Find where payment retries are scheduled and how the backoff is chosen. ${'Look through the services and the queue workers. '.repeat(5)}`;
       const spawn = async (id: string, p: string, description: string) =>
-        emit('agent.spawn', { subagentType: 'Explore', description, prompt: p, parentModel: 'claude-opus-5-5' }, async (x: any) => {
+        emit('agent.spawn', { subagentType: 'Explore', description, prompt: p, parentModel: 'claude-opus-5-6' }, async (x: any) => {
           spawned = x;
           return { agentId: id, model: x.model ?? x.parentModel };
         });
@@ -3589,7 +3722,7 @@ describe('jev-governor hooks against a fake engine', () => {
       // No list from the engine: agents that started and have not finished are counted.
       agentListDown = true;
       try {
-        for (const id of ['s1', 's2', 's3']) await emit('agent.spawn', { tool_use_id: '', subagentType: 'Explore', description: 'look', prompt: 'look around', parentModel: 'claude-opus-5-5', fork: false, background: true }, async () => ({ agentId: id, model: 'm' }));
+        for (const id of ['s1', 's2', 's3']) await emit('agent.spawn', { tool_use_id: '', subagentType: 'Explore', description: 'look', prompt: 'look around', parentModel: 'claude-opus-5-6', fork: false, background: true }, async () => ({ agentId: id, model: 'm' }));
         expect((await callAgent('q1')).deny).toContain('3 agents are already running');
         await emit('turn.complete', { turnId: 'x', agentId: 's1', answer: 'done', reason: 'answer', isAborted: false, durationMs: 1 }, async () => ({ text: '' }));
         expect((await callAgent('q2')).context).toEqual([expect.stringContaining('More than 2 agents running')]);
@@ -3602,7 +3735,7 @@ describe('jev-governor hooks against a fake engine', () => {
     const capLines = (id: string) =>
       [...files.entries()].filter(([p]) => p.endsWith(`${id}.jsonl`)).flatMap(([, t]) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l))).filter((l) => l.kind === 'agent-limit');
     const spawnSeen = (id: string, more: Record<string, unknown> = {}) =>
-      emit('agent.spawn', { tool_use_id: '', subagentType: 'Explore', description: 'look', prompt: 'look around', parentModel: 'claude-opus-5-5', fork: false, background: true, ...more }, async () => ({ agentId: id, model: 'm', ...(more.isTeammate ? { teammateId: id } : {}) }));
+      emit('agent.spawn', { tool_use_id: '', subagentType: 'Explore', description: 'look', prompt: 'look around', parentModel: 'claude-opus-5-6', fork: false, background: true, ...more }, async () => ({ agentId: id, model: 'm', ...(more.isTeammate ? { teammateId: id } : {}) }));
     const tick = () => new Promise<void>((r) => void macrotask(r));
 
     it('a list that is missing or throws at once: the agents seen are counted, and nothing is left reserved', async () => {
@@ -3665,7 +3798,7 @@ describe('jev-governor hooks against a fake engine', () => {
       // d1's tool starts its agent when let, then runs until finished.
       const d1 = callAgent('d1', undefined, async () => {
         await gateA;
-        await emit('agent.spawn', { tool_use_id: 'd1', subagentType: 'Explore', description: 'job', prompt: 'do the job', parentModel: 'claude-opus-5-5', fork: false, background: false }, async () => ({ agentId: 'x1', model: 'm' }));
+        await emit('agent.spawn', { tool_use_id: 'd1', subagentType: 'Explore', description: 'job', prompt: 'do the job', parentModel: 'claude-opus-5-6', fork: false, background: false }, async () => ({ agentId: 'x1', model: 'm' }));
         agentList = [{ id: 'x1', status: 'running', description: 'job', type: 'Explore' }];
         await doneA;
         return { result: {} };
@@ -3740,7 +3873,7 @@ describe('jev-governor hooks against a fake engine', () => {
       let seen: any;
       const result = await emit(
         'agent.spawn',
-        { subagentType: 'general-purpose', description, prompt: `${description}: do the job in /work/app/src.`, parentModel: 'claude-opus-5-5', ...extra },
+        { subagentType: 'general-purpose', description, prompt: `${description}: do the job in /work/app/src.`, parentModel: 'claude-opus-5-6', ...extra },
         async (x: any) => {
           seen = x;
           return { agentId, model: x.model ?? x.parentModel };
@@ -3816,7 +3949,7 @@ describe('jev-governor hooks against a fake engine', () => {
         Object.assign(jevBrief, { complete: 0.1, tooBig: 0.1, steps: 2 });
         const thin = await spawn('Add the retry option', 'deny-2');
         expect(thin.result.deny).toContain('too thin for a smaller model');
-        expect((await spawn('Add the retry option', 'deny-2')).seen.model).toBe('claude-sonnet-5-5');
+        expect((await spawn('Add the retry option', 'deny-2')).seen.model).toBe('claude-sonnet-5-6');
         // A complete brief for the same lighter model is not touched.
         Object.assign(jevBrief, { complete: 0.9 });
         expect((await spawn('Add the timeout option', 'deny-3')).result.deny).toBeUndefined();
@@ -3851,17 +3984,17 @@ describe('jev-governor hooks against a fake engine', () => {
         jevTier = 'strong'; // Jev alone would send these to Opus (P(opus) 0.6).
         Object.assign(jevBrief, { complete: 0.9, tooBig: 0.1, steps: 2, role: 'implement' });
         const impl = await spawn('Implement the export module', 'role-1');
-        expect(impl.seen.model).toBe('claude-sonnet-5-5');
+        expect(impl.seen.model).toBe('claude-sonnet-5-6');
         expect(impl.seen.prompt).toContain('<scope-note>');
         Object.assign(jevBrief, { role: 'plan_review' });
         jevTier = 'standard';
-        expect((await spawn('Review the auth design', 'role-2')).seen.model).toBe('claude-opus-5-5');
+        expect((await spawn('Review the auth design', 'role-2')).seen.model).toBe('claude-opus-5-6');
         Object.assign(jevBrief, { role: 'docs_tests' });
         expect((await spawn('Write the README for the export module', 'role-3')).seen.model).toBe('claude-haiku-5-5');
         // A thin brief keeps the model Jev chose.
         jevTier = 'strong';
         Object.assign(jevBrief, { complete: 0.2, role: 'implement' });
-        expect((await spawn('Implement the import module', 'role-4')).seen.model).toBe('claude-opus-5-5');
+        expect((await spawn('Implement the import module', 'role-4')).seen.model).toBe('claude-opus-5-6');
         const entries = ledgerOf('roles-session').filter((e) => e.kind === 'subagent');
         expect(entries[0]).toMatchObject({ brief: { role: 'implement', roleMode: 'on', roleWould: 'standard' } });
         expect(entries[0]!.reasons.join(' ')).toContain('role implement');
@@ -3869,7 +4002,7 @@ describe('jev-governor hooks against a fake engine', () => {
         await setCfg({ router: { roles: 'shadow' } });
         Object.assign(jevBrief, { complete: 0.9, role: 'implement' });
         const watched = await spawn('Implement the export module again', 'role-5');
-        expect(watched.seen.model).toBe('claude-opus-5-5');
+        expect(watched.seen.model).toBe('claude-opus-5-6');
         const last = ledgerOf('roles-session').filter((e) => e.kind === 'subagent').at(-1)!;
         expect(last.brief).toMatchObject({ roleMode: 'shadow', roleWould: 'standard' });
         expect(last.reasons.join(' ')).toContain('(shadow) role implement');
@@ -3894,7 +4027,7 @@ describe('jev-governor hooks against a fake engine', () => {
       let seen: any;
       await emit(
         'agent.spawn',
-        { subagentType, description: 'Check the plan', prompt: 'Decision: keep one SQLite file per user. Question: is it safe?', parentModel: 'claude-opus-5-5', ...extra },
+        { subagentType, description: 'Check the plan', prompt: 'Decision: keep one SQLite file per user. Question: is it safe?', parentModel: 'claude-opus-5-6', ...extra },
         async (x: any) => {
           seen = x;
           return { agentId, model: x.model ?? x.parentModel };
@@ -3931,10 +4064,10 @@ describe('jev-governor hooks against a fake engine', () => {
         await startSession('advisor-spawn');
         expect(await offered('jev-governor:fable-advisor')).toBe(false);
         expect(await offered('jev-governor:scout')).toBe(true);
-        expect((await spawn('jev-governor:fable-advisor', 'adv-0')).model).toBe('claude-opus-5-5');
+        expect((await spawn('jev-governor:fable-advisor', 'adv-0')).model).toBe('claude-opus-5-6');
         await setFable({ advisor: true });
         expect(await offered('jev-governor:fable-advisor')).toBe(true);
-        const seen = await spawn('jev-governor:fable-advisor', 'adv-1', { model: 'claude-sonnet-5-5' });
+        const seen = await spawn('jev-governor:fable-advisor', 'adv-1', { model: 'claude-sonnet-5-6' });
         expect(seen).toMatchObject({ model: 'claude-fable-5-2' });
         const entry = ledgerOf('advisor-spawn').filter((e) => e.kind === 'subagent' && e.agent === 'fable-advisor').at(-1);
         expect(entry).toMatchObject({ model: 'claude-fable-5-2', effort: 'xhigh' });
@@ -3958,7 +4091,7 @@ describe('jev-governor hooks against a fake engine', () => {
       expect((await spawn('jev-governor:scout', 'sc-1')).model).toBe('claude-haiku-5-5');
       const entry = ledgerOf('scout-spawn').find((e) => e.kind === 'subagent' && e.agent === 'scout');
       expect(entry).toMatchObject({ light: true, lightApplied: true, model: 'claude-haiku-5-5', effort: 'medium' });
-      expect((await spawn('jev-governor:scout', 'sc-2', { model: 'claude-sonnet-5-5' })).model).toBe('claude-sonnet-5-5');
+      expect((await spawn('jev-governor:scout', 'sc-2', { model: 'claude-sonnet-5-6' })).model).toBe('claude-sonnet-5-6');
     });
 
     it('sends the model to the advisor when a check still fails after two different fixes, once', async () => {
@@ -4131,7 +4264,7 @@ describe('jev-governor hooks against a fake engine', () => {
         await emit('prompt.submit', { text: 'Build the landing page' });
         await emit('turn.start', { turnId: 'cp-1', text: 'Build the landing page' });
         const spawn = (n: number): Promise<any> =>
-          emit('agent.spawn', { tool_use_id: `cp-s${n}`, subagentType: 'general-purpose', description: `part ${n}`, prompt: `Build part ${n}.`, parentModel: 'claude-opus-5-5' }, async () => ({ agentId: `cp-a${n}` }));
+          emit('agent.spawn', { tool_use_id: `cp-s${n}`, subagentType: 'general-purpose', description: `part ${n}`, prompt: `Build part ${n}.`, parentModel: 'claude-opus-5-6' }, async () => ({ agentId: `cp-a${n}` }));
         for (let i = 1; i <= 25; i++) await spawn(i);
         // The fan-out he just ordered: no note within 15 minutes of his message.
         expect(await call('cp-t1', { tool: 'Read', file_path: '/work/app/a.ts' })).not.toContain('checkpoint-note');
@@ -4164,7 +4297,7 @@ describe('jev-governor hooks against a fake engine', () => {
       await emit('prompt.submit', { text: 'Сделай лендинг. Только React, без Next. Нельзя трогать backend. Never mind the English line. Thanks.' });
       let seen: any;
       const run = async (extra: Record<string, unknown>): Promise<any> => {
-        await emit('agent.spawn', { tool_use_id: 'or-s', subagentType: 'general-purpose', description: 'Landing', prompt: 'Build the landing page.', parentModel: 'claude-opus-5-5', ...extra }, async (x: any) => {
+        await emit('agent.spawn', { tool_use_id: 'or-s', subagentType: 'general-purpose', description: 'Landing', prompt: 'Build the landing page.', parentModel: 'claude-opus-5-6', ...extra }, async (x: any) => {
           seen = x;
           return { agentId: 'or-a' };
         });
@@ -4230,12 +4363,12 @@ describe('jev-governor hooks against a fake engine', () => {
       };
       const run = async (agentId: string, prompt: string): Promise<{ model: unknown; step: { model: string; effort: unknown } }> => {
         let model: unknown;
-        await emit('agent.spawn', { subagentType: 'general-purpose', description: 'Parser', prompt, parentModel: 'claude-opus-5-5' }, async (x: any) => {
+        await emit('agent.spawn', { subagentType: 'general-purpose', description: 'Parser', prompt, parentModel: 'claude-opus-5-6' }, async (x: any) => {
           model = x.model;
           return { agentId, model: x.model ?? x.parentModel };
         });
         let step = { model: '', effort: undefined as unknown };
-        const it = handlers.get('turn.step')![0]!($, { turnId: `t-${agentId}`, agentId, model: String(model ?? 'claude-opus-5-5'), effort: 'medium' }, async function* (x: any) {
+        const it = handlers.get('turn.step')![0]!($, { turnId: `t-${agentId}`, agentId, model: String(model ?? 'claude-opus-5-6'), effort: 'medium' }, async function* (x: any) {
           step = { model: x.model, effort: x.effort };
           yield x;
         });
@@ -4253,8 +4386,8 @@ describe('jev-governor hooks against a fake engine', () => {
         await startSession('executors-claude');
         // Corpags reads the same mode in the settings file: nothing more to send.
         expect(await sent('ex-1')).toBeUndefined();
-        expect(await run('ex-a1', marker('opus', 'high', 'claude'))).toEqual({ model: 'claude-opus-5-5', step: { model: 'claude-opus-5-5', effort: 'high' } });
-        expect(await run('ex-a2', marker('sonnet', 'medium', 'claude'))).toEqual({ model: 'claude-sonnet-5-5', step: { model: 'claude-sonnet-5-5', effort: 'medium' } });
+        expect(await run('ex-a1', marker('opus', 'high', 'claude'))).toEqual({ model: 'claude-opus-5-6', step: { model: 'claude-opus-5-6', effort: 'high' } });
+        expect(await run('ex-a2', marker('sonnet', 'medium', 'claude'))).toEqual({ model: 'claude-sonnet-5-6', step: { model: 'claude-sonnet-5-6', effort: 'medium' } });
         expect(ledgerOf('executors-claude').filter((e) => e.kind === 'subagent').at(-1)!.reasons[0]).toContain('stands in for codex (gpt-6.2-sol)');
 
         // Fable stand-ins come with Fable-pinned helpers (`fable.helpers: 'fable'`).

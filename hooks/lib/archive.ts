@@ -3,6 +3,7 @@
 // read it back instead of re-running the tool or guessing. Pure: the caller
 // writes the files and hands back their paths.
 
+import { imageNote, type ImageSize } from './compaction/images.ts';
 import type { CallDecision, Message, ToolCall } from './compaction/types.ts';
 
 export type PrunedCall = {
@@ -10,11 +11,12 @@ export type PrunedCall = {
   tool: string;
   input: Record<string, unknown>;
   result: string;
+  images?: ImageSize;
   isError: boolean;
   action: 'drop_result' | 'drop_call';
 };
 
-/** The calls the decisions drop or truncate, with their full input and output. */
+/** The calls the decisions drop or truncate, with their input, text output and optional image metadata. */
 export function prunedCalls(
   messages: readonly Message[],
   decisions: readonly CallDecision[],
@@ -38,6 +40,7 @@ export function prunedCalls(
       tool: call.tool,
       input: call.input,
       result: result?.text ?? '',
+      ...(call.images ? { images: call.images } : {}),
       isError: result?.isError ?? call.isError,
       action: decision.action,
     });
@@ -96,7 +99,7 @@ export function editedPath(tool: string, input: Record<string, unknown>): string
   return typeof path === 'string' && path.trim() ? path.trim() : undefined;
 }
 
-/** What a pruned call's archive file holds: the call, then its output verbatim. */
+/** What a pruned call's archive file holds: the call, then its media count and verbatim text output. */
 export function archiveText(call: PrunedCall): string {
   return [
     `# ${callLabel(call.tool, call.input, 300)}`,
@@ -106,6 +109,7 @@ export function archiveText(call: PrunedCall): string {
     inputJson(call.input),
     '',
     '## output',
+    ...(call.images ? ['[' + imageNote(call.images) + ' omitted from text archive. See the original tool input above.]'] : []),
     call.result,
     '',
   ].join('\n');
@@ -143,7 +147,7 @@ export function indexLine(call: PrunedCall, path: string): string {
   const what = call.action === 'drop_call' ? 'call removed' : 'output truncated';
   const size = isPointerText(call.result) ? 'output archived earlier' : `${call.result.length} chars`;
   const file = path.slice(path.lastIndexOf('/') + 1);
-  return `- ${callLabel(call.tool, call.input)}${call.isError ? ' → error' : ''} · ${what} · ${size} → ${file}`;
+  return `- ${callLabel(call.tool, call.input)}${call.isError ? ' → error' : ''} · ${what} · ${size}${call.images ? ', ' + imageNote(call.images) : ''} → ${file}`;
 }
 
 /** The note the compacted history carries about calls removed whole. */
@@ -153,9 +157,9 @@ export function indexNote(count: number, indexPath: string): string {
 
 /**
  * Puts the archive into the compacted history: a truncated result's note now
- * names its file, and the first rebuilt message mentions the index when calls
- * were removed whole. Messages the library returned untouched stay the same
- * objects (the engine keeps them whole by their handle).
+ * names its file, and the first rebuilt result mentions the index when calls
+ * were removed whole. Keep the note inside the result to avoid creating a
+ * fresh chat message. Untouched rows retain their original handle.
  */
 export function withPointers(
   original: readonly Message[],
@@ -172,7 +176,9 @@ export function withPointers(
     const call = truncated.get(id);
     return call ? pointerText(call.result, isError, headChars, paths.get(id)!) : text;
   };
-  const alreadyNoted = index !== undefined && original.some((m) => m.text.includes(index.path));
+  const alreadyNoted = index !== undefined && original.some((m) =>
+    m.text.includes(index.path) || m.toolResults?.some((result) => result.text.includes(index.path)),
+  );
   let noted = alreadyNoted || index === undefined || index.removed === 0;
   return compacted.map((message) => {
     if (own.has(message)) return message;
@@ -189,9 +195,10 @@ export function withPointers(
           : result,
       );
     }
-    if (!noted && index) {
+    const first = rebuilt.toolResults?.[0];
+    if (!noted && index && first) {
       noted = true;
-      rebuilt.text = rebuilt.text.trim() ? `${rebuilt.text}\n\n${indexNote(index.removed, index.path)}` : indexNote(index.removed, index.path);
+      rebuilt.toolResults![0] = { ...first, text: `${first.text}\n\n${indexNote(index.removed, index.path)}` };
     }
     return rebuilt;
   });

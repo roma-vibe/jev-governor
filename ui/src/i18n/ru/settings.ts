@@ -68,8 +68,8 @@ export default {
   'The mod chooses between two tiers. Change the identifiers only when new versions are released.':
     'Мод выбирает между двумя уровнями. Идентификаторы меняйте, только когда выходят новые версии.',
   'Standard tier (Sonnet)': 'Стандартный уровень (Sonnet)',
-  'Model for tasks where Sonnet 5.5 is enough. Uses up subscription limits noticeably slower than Opus.':
-    'Модель для задач, где хватает Sonnet 5.5. Расходует лимиты подписки заметно медленнее Opus.',
+  'Model for tasks where Sonnet 5.6 is enough. Uses up subscription limits noticeably slower than Opus.':
+    'Модель для задач, где хватает Sonnet 5.6. Расходует лимиты подписки заметно медленнее Opus.',
   'Move the main chat to Sonnet': 'Переводить основной чат на Sonnet',
   'On: where Jev finds a task easy and the switch pays in dollars, the main chat moves from Opus down to Sonnet. Off (the default): the mod never moves the main chat down, because answers on Sonnet were corrected about twice as often as on Opus for equally easy tasks. A chat you started on Sonnet yourself stays on it and still moves up to Opus for hard tasks. Subagents are not affected: they are still given Sonnet for easy tasks.':
     'Включено: там, где Jev считает задачу лёгкой и переключение окупается в долларах, основной чат переходит с Opus на Sonnet. Выключено (по умолчанию): мод никогда не понижает модель основного чата, потому что ответы Sonnet на одинаково лёгких задачах приходилось поправлять примерно вдвое чаще, чем ответы Opus. Чат, который вы сами начали на Sonnet, остаётся на нём и по-прежнему поднимается на Opus для сложных задач. Субагентов это не касается: лёгкие задачи они по-прежнему получают на Sonnet.',
@@ -82,8 +82,8 @@ export default {
   'Jev decides on every turn whether the chat needs Opus. Moving down to Sonnet is a separate switch, “Move the main chat to Sonnet” under Models. When off, the model stays the one you chose yourself.':
     'Jev решает на каждом ходе, нужна ли чату Opus. Переход вниз, на Sonnet, включается отдельно: «Переводить основной чат на Sonnet» в разделе «Модели». Выключено — модель остаётся той, что вы выбрали сами.',
   'Choose effort every turn': 'Выбирать effort каждый ход',
-  'Jev picks the reasoning depth for each turn. Changing effort does not reset the cache on Opus/Sonnet 5.5, so it is safe. When off, effort stays as it was.':
-    'Jev подбирает глубину рассуждений на каждый ход. Смена effort не сбрасывает кэш на Opus/Sonnet 5.5, поэтому безопасна. Выключено — effort остаётся прежним.',
+  'Jev picks the reasoning depth for each turn. Changing effort does not reset the cache on Opus/Sonnet 5.6, so it is safe. When off, effort stays as it was.':
+    'Jev подбирает глубину рассуждений на каждый ход. Смена effort не сбрасывает кэш на Opus/Sonnet 5.6, поэтому безопасна. Выключено — effort остаётся прежним.',
   'Threshold for switching to Opus': 'Порог перехода на Opus',
   'The probability from Jev that Opus is needed at which the main chat switches to Opus where the cache is cold or the context is small. A lower threshold means Opus more often (higher quality, limits spent faster); a higher one, less often.':
     'Вероятность от Jev, что нужна Opus, при которой основной диалог переключается на Opus там, где кэш холодный или контекст маленький. Ниже порог — чаще Opus (качество выше, лимиты тратятся быстрее); выше — реже.',
@@ -183,8 +183,8 @@ export default {
   'Adds the list of specialists to the subagent types available to Claude. This uses context, so it is hidden by default: the mod picks the specialist itself.':
     'Добавляет список специалистов в доступные Claude типы субагентов. Это расходует контекст, поэтому по умолчанию скрыто: мод подбирает специалиста сам.',
   'Specialist author model': 'Модель-автор специалистов',
-  'The model that writes drafts of agents and skills. Sonnet 5.5 with low effort is usually enough.':
-    'Модель, которая пишет черновики агентов и навыков. Sonnet 5.5 с низким effort обычно достаточно.',
+  'The model that writes drafts of agents and skills. Sonnet 5.6 with low effort is usually enough.':
+    'Модель, которая пишет черновики агентов и навыков. Sonnet 5.6 с низким effort обычно достаточно.',
   'Draft timeout': 'Таймаут черновика',
   'ms': 'мс',
   'How long to wait for a specialist draft. After that the launch goes ahead as an ordinary subagent.':
@@ -220,6 +220,9 @@ export default {
   'msgs': 'сообщ.',
   'How many recent messages are never compacted. More is safer for the current work, with smaller savings.':
     'Сколько свежих сообщений никогда не сжимается. Больше — безопаснее для текущей работы, меньше экономия.',
+  'Current turn evidence budget': 'Объём сохранённых наблюдений текущего хода',
+  'Keep short successful results from described commands in order, counting the input and output together. Zero disables this reservation. Images from the current turn remain protected.':
+    'Сохраняются короткие успешные результаты команд с описанием, начиная с первых. В объём входят сама команда и вывод. Ноль отключает резерв. Изображения текущего хода всё равно сохраняются.',
   'Length of the kept beginning': 'Длина сохранённого начала',
   'characters': 'символов',
   'How many characters of the beginning of the output remain from a trimmed tool result.':
@@ -240,14 +243,14 @@ export default {
   'After the cache expires the rewrite is unavoidable, so any savings are free: the threshold is low. Below it nothing is done.':
     'После истечения кэша перезапись неизбежна, поэтому любая экономия бесплатна: порог низкий. Ниже него ничего не делается.',
   'Fold old dialog text at compaction': 'Сворачивать старый текст диалога при сжатии',
-  'Compaction itself only prunes tool calls, so in a long chat earlier answers, agent reports, monitor events and long pastes were carried through every compaction and written into the cache again each time. With this on, each compaction folds such messages older than the newest turns to their first lines plus a link to a file with the full text; Claude reads the file when it needs a detail. Jev keeps the messages the current work still relies on. On a long real chat this removed 35–67% of the dialog text per compaction; graded in hindsight, none of 380 folded messages was needed beyond its first lines.':
-    'Само сжатие убирает только вызовы инструментов, поэтому в длинном чате прежние ответы, отчёты агентов, события мониторов и длинные вставки проходили через каждое сжатие и каждый раз заново записывались в кэш. Когда включено, каждое сжатие сворачивает такие сообщения старше последних ходов до первых строк и ссылки на файл с полным текстом; нужна деталь — Claude прочитает файл. Сообщения, на которые опирается текущая работа, Jev оставляет. На длинном реальном чате это убирало 35–67% текста диалога за сжатие; при проверке задним числом ни одно из 380 свёрнутых сообщений не понадобилось дальше первых строк.',
+  'For older messages that Jev can shorten, send dated excerpts and archive paths to the model as hidden context. An unknown date or an unavailable archive keeps the original message intact.':
+    'Модель получает датированные отрывки старых сообщений и ссылки на архив в скрытом контексте. Если дата неизвестна или архив недоступен, сообщение остаётся целиком.',
   'Never fold the newest turns': 'Не сворачивать последние ходы',
   'How many of your newest prompts, with everything after them, always stay verbatim.':
     'Сколько ваших последних сообщений вместе со всем, что после них, всегда остаются дословно.',
   'Save removed content to an archive': 'Сохранять убранное в архив',
-  'Every removed call (input and full output) is saved to a file, and a link to it stays in the context. If an old detail is needed, Claude reads it from the file instead of running it again. Archive reads appear in the journal as output-read. Kept for 7 days, with the same overall limit as trimmed outputs.':
-    'Каждый убранный вызов (вход и полный вывод) сохраняется в файл, а в контексте остаётся ссылка на него. Нужна старая деталь — Claude прочитает её из файла вместо повторного запуска. Чтения архива видны в журнале как output-read. Хранится 7 дней, общий лимит как у обрезанных выводов.',
+  'Save the input and text output of removed calls, including a count and size estimate for images. Shortened results can link to the archive. Reading a file records output-read in the journal.':
+    'Сохраняются входные данные и текстовый вывод удалённых вызовов, количество изображений и оценка их размера. Сокращённые результаты могут содержать ссылки на архив. Чтение файла отмечается в журнале как output-read.',
   'Limit on the share removed in one compaction': 'Предел доли убранного за одно сжатие',
   'If Jev wants to remove more than this share of the history, the mod restores the calls Jev was least sure about removing until the share drops to the limit; a huge output is restored only if it cannot be avoided. A single compaction that removed 95% (it happened on 5 October) leaves the model guessing what it had. 1 means no limit; below 0.5 is not allowed: such a compaction would not reach the minimum benefit and would be skipped.':
     'Если Jev хочет убрать больше этой доли истории, мод возвращает вызовы, в удалении которых Jev был менее всего уверен, пока доля не опустится до предела; огромный вывод возвращается, только если без него не обойтись. Одно сжатие, убравшее 95% (было 5 октября), оставляет модель гадать, что у неё было. 1 — без предела, ниже 0.5 нельзя: такое сжатие не дотянет до минимальной пользы и будет пропускаться.',

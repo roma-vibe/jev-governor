@@ -3,7 +3,9 @@
 // - result previews in the history (`resultPreviewChars`), left out first when it must shrink;
 // - the owner's words (./owner.ts) shrink last: a poll's answer stays whole in every stage, a
 //   typed or mid-turn message is abridged only beyond OWNER_TEXT_CAP until all else is shrunk.
+// - account for image results by count and estimated tokens, without copying media.
 
+import { imageNote } from './images.ts';
 import { capOwnerText, isOwnerMessage, isOwnerTool, OWNER_TEXT_CAP, ownerResultNote } from './owner.ts';
 import { estimateTokens, goalFromMessages, isPinned, resultNote, STATE_CONTEXT, truncate } from './state.ts';
 import type {
@@ -48,7 +50,7 @@ function compactCall(call: ToolCall, filter?: (text: string) => string): string 
     .join(' ');
   return `${call.id} ${call.tool} ${truncate(input, INPUT_CHARS[2])} → ${
     call.isError ? 'error' : 'ok'
-  } ${call.resultChars}ch`;
+  } ${call.resultChars}ch${call.images ? ' ' + imageNote(call.images) : ''}`;
 }
 
 /**

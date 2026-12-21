@@ -95,7 +95,7 @@ export type GovernorConfig = {
      * subagent (the model ladder). Off: the 0.3.x behaviour, a warm upgrade at `forceUpgradeAt`.
      */
     mainUpgradeRiskyOnly: boolean;
-    /** Choose the main conversation's effort every turn (cache-safe on Opus/Sonnet 5.5). */
+    /** Choose the main conversation's effort every turn (cache-safe on Opus/Sonnet 5.6). */
     mainEffort: boolean;
     /** Choose model and effort for every subagent at spawn. */
     subagents: boolean;
@@ -111,7 +111,7 @@ export type GovernorConfig = {
     subagentStrongAt: number;
     /**
      * Read-only subagents with an easy task on the light model (Haiku 5.5): $0.10/$0.50 per MTok and
-     * cache reads at $0.01 under a 100K-token prompt (5× that above), against Sonnet 5.5's $2/$10 and
+     * cache reads at $0.01 under a 100K-token prompt (5× that above), against Sonnet 5.6's $2/$10 and
      * $0.10. `shadow` only records what it would have chosen.
      */
     lightSubagents: 'off' | 'shadow' | 'on';
@@ -143,8 +143,8 @@ export type GovernorConfig = {
     expectedTurns: number;
     /**
      * Turns after a model switch before the next one (warm cache): another switch would rewrite the
-     * cache again and drop the reasoning of the turns between (Opus 5.5 and Sonnet 5.5 cannot read
-     * each other's thinking). A clear upgrade, a risky task or a critical budget still switch.
+     * cache again and drop the reasoning of the turns between (Sonnet 5.6 cannot read
+     * the thinking of Opus 5.6; on 5.5 neither reads the other's). A clear upgrade, a risky task or a critical budget still switch.
      */
     settleTurns: number;
     /** Never move to the standard tier when the context is larger than this. */
@@ -283,6 +283,8 @@ export type GovernorConfig = {
     minReductionRatio: number;
     keepThreshold: number;
     preserveRecentMessages: number;
+    /** Intact short observations to protect in the active turn (input and output). */
+    evidenceChars: number;
     truncateHeadChars: number;
     maxStateTokens: number;
     maxRequestTokens: number;
@@ -593,6 +595,12 @@ export type GovernorConfig = {
    */
   critic: { enabled: boolean; at: number; gate: boolean; model: string };
   /**
+   * Verification rules (lib/verify.ts): a short standing rule on how much checking a project keeps,
+   * added to the owner's tasks and to the main chat's subagents while `enabled`. `standard` names the
+   * Corpags standard with the full text ('' for none). `/jevg verify on|off` switches it for every session.
+   */
+  verification: { enabled: boolean; standard: string };
+  /**
    * Long-run checkpoint (lib/checkpoint.ts): `afterMinutes` of wall time or `afterSpawns` subagent
    * launches since the owner last wrote (0: that limit is off; launches within `spawnQuietMinutes` of his
    * message do not count) put a `<checkpoint-note>` on the main chat's next tool result: stop starting
@@ -822,6 +830,8 @@ export type LedgerEntry = {
    */
   autoWindow?: { tokens?: number; source?: string; by: 'mod' | 'user' | 'none'; wanted?: number };
   compaction?: {
+    /** Image token estimates are included in both sizes at 3.5 character equivalents per token. */
+    images?: { before: { count: number; tokens: number }; after: { count: number; tokens: number } };
     charsBefore: number;
     charsAfter: number;
     ratio: number;
@@ -898,6 +908,9 @@ export type LedgerEntry = {
      * because the chat already has them (named by id in one line instead).
      */
     consulted?: boolean;
+    /** A consult's reply kind and its redacted degradation reason, if any. */
+    status?: string;
+    degraded?: string;
     why?: string;
     detail?: string;
     given?: number;

@@ -73,6 +73,22 @@ describe('archive text', () => {
 });
 
 describe('withPointers', () => {
+  it('keeps the original assistant row when only the result mirror is shortened', () => {
+    const messages = session();
+    const original = { ...messages[1]!, handle: 'response', toolUses: [{ ...messages[1]!.toolUses[0]!, text: LONG }] };
+    messages[1] = original;
+    const { calls, decisions } = decide(messages, { u1: 'drop_result', u2: 'drop_call' });
+    const compacted = applyDecisions(messages, decisions, calls, 100);
+    const out = withPointers(messages, compacted, prunedCalls(messages, decisions, calls), new Map([['u1', '/arch/u1.txt']]), 100, {
+      path: '/arch/index.md',
+      removed: 1,
+    });
+    expect(out[1] === original).toBe(true);
+    expect(out[2]!.toolResults![0]!.text).toContain('/arch/u1.txt');
+    expect(out[2]!.toolResults![0]!.text).toContain('/arch/index.md');
+    expect(out[2]!.text).toBe('');
+  });
+
   it('names the archive file in truncated results and notes removed calls once', () => {
     const messages = session();
     const { calls, decisions } = decide(messages, { u1: 'drop_result', u2: 'drop_call' });
@@ -88,7 +104,8 @@ describe('withPointers', () => {
     expect(result.text).toContain('full output: /arch/u1.txt');
     expect(result.text).not.toContain('re-run the tool if needed');
     expect(out.flatMap((m) => m.toolUses).some((t) => t.tool_use_id === 'u2')).toBe(false);
-    expect(out.filter((m) => m.text.includes('/arch/index.md'))).toHaveLength(1);
+    expect(out.flatMap((m) => m.toolResults ?? []).filter((r) => r.text.includes('/arch/index.md'))).toHaveLength(1);
+    expect(out.some((m) => m.text.includes('/arch/index.md'))).toBe(false);
     // Untouched messages stay the engine's own objects.
     expect(out[0]).toBe(messages[0]);
     expect(out.at(-1)).toBe(messages.at(-1));

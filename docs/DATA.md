@@ -63,7 +63,7 @@ one skill can serve several agents. Limits: description 200 chars, prompt
 1500, skill body 2000, 4 skills per agent.
 
 `tier`/`effort` set to anything but `auto` pin that agent's model tier
-(`standard` = Sonnet 5.5, `strong` = Opus 5.5) or effort; otherwise Jev
+(`standard` = Sonnet 5.6, `strong` = Opus 5.6) or effort; otherwise Jev
 decides per task.
 
 ## Drafts
@@ -71,7 +71,7 @@ decides per task.
 1. UI writes `drafts/<id>.json` with `status: "pending"` and
    `request.description`.
 2. Any Claude Code session running the mod picks it up within ~8 s, sets
-   `working`, drafts with `$.model.complete` (Sonnet 5.5, low effort) and
+   `working`, drafts with `$.model.complete` (Sonnet 5.6, low effort) and
    writes `done` with `result: { agent, skills }`, or `error`.
 3. The UI shows the result for review; accepting saves `agents/` and
    `skills/` files and deletes the draft. When an existing agent already
@@ -150,8 +150,9 @@ and `-grader-2`), and Jev's vote then split between them. Now:
   `archive`: pruned / folded / trim / tool-results / other, since 0.3.4).
 - `compact` also carries `compaction.archived`: pruned calls saved to files,
   and `compaction.folded: { candidates, folded, chars, requests, byKind, keeps }`: old
-  dialog messages Jev was asked about, folded, the characters that went, and
-  per kind (answer / paste / agent / monitor / task); `keeps` (0.3.4) lists each
+  dialog messages Jev was asked about, folded, net characters saved after the
+  hidden reminder, and counts per kind (answer / paste / agent / monitor / task).
+  `keeps` (0.3.4) lists each
   candidate as `kind:keep:chars:turnsAgo`, Jev's probability that it must stay.
 - `handoff` — a capsule made in the old chat (`action: create`) or attached in a new one (`attach`): `handoff: { id, tokens, sourceTokens, turns, brief, jev, path }`.
 - `hint` — the new-chat suggestion was shown: `newTopic`, `reasons` (context size).
@@ -208,11 +209,19 @@ and `-grader-2`), and Jev's vote then split between them. Now:
 - `compact` also carries `compaction.restored` (calls put back because Jev
   would have removed more than `compaction.maxPruneRatio`) and
   `compaction.via` (`api` / `command`: how our own compaction was started).
+  `compaction.images` holds `before` and `after` counts and estimated tokens
+  (`{ count, tokens }`) if images were present. All compaction sizes count
+  3.5 character equivalents per image token. Read reports display dimensions,
+  falling back to original dimensions. The estimate is pixels divided by 750,
+  rounded up, or 1,500 tokens for an image with unknown dimensions. The mod
+  counts additional API image blocks without retaining their payloads.
   `compaction.owner` (`{ polls, carried }`, when either is above 0): poll calls
   (AskUserQuestion) kept whole without asking Jev, and messages the owner typed
-  mid-turn carried into the text of the message they came with, so pruning
-  that message's tool results does not lose them. The owner's own words are
-  folded or abridged only beyond 4000 chars, and then keep their head and tail.
+  mid-turn carried into Jev's view. The engine keeps their original result
+  row including its attachments. Main tracks deliveries in memory for the turn
+  in case the API read fails. A failed or denied read writes an `error` row
+  without the payload. Owner text over 4000 characters keeps its head and tail
+  in Jev's view.
 - `handoff` also has `action: clear` (the chat cleared by `/jevg fresh`) and
   `handoff.fresh` on a capsule `/jevg fresh` made; `handoff.auto` and
   `handoff.newTopic` when auto fresh made it (0.3.28).
@@ -250,8 +259,11 @@ and `-grader-2`), and Jev's vote then split between them. Now:
   (owner rules cut from the brief because the chat has them), `files` / `areas` (0.3.40: how many the consult named) and `chars` (the block injected, 0 when skipped). A consult
   has `applied`/`ok` as before (a failed one: `ok: false`, `error`, nothing injected); a skip has `applied: false`,
   `ok: true`, no `requestId`. From the first task on, each owner prompt gets one such row. Kept in the store as
-  `corp-state:<session>`: `{ given, consults, lastAt, lastTask, ownerAt }` (ids, count, time of the last consult, its task
+  `corp-state:<session>`: `{ given, consults, lastAt, lastTask, ownerAt, warned? }` (ids, count, time of the last consult, its task
   text cut to 1,500 chars, when the owner last wrote), so a resumed chat does not repeat what it has.
+- From 0.3.48 an attempted consult also records `memory.status` (e.g. `brief`, `packet`,
+  `unknown`, or `unavailable` for no usable response) and `memory.degraded`
+  (a filtered reason or the empty string). `warned` marks a warning already shown this session.
 - Corpags requests (0.3.32, `hooks/lib/request.ts`): the consult's `memory` entry (`action: "corp"`, `ok`)
   carries `requestId`, and `usage`, `turn`, `subagent` and `mod-call` entries carry `req`, the request
   they belong to. A session's current request is its last consult's: the mod's own at the chat's first
@@ -371,8 +383,8 @@ path, first and last entry time, the mod version, counts and dollar sums; no pro
   correction 25% of the time against 14% on Opus for tasks Jev judged equally easy (P(opus) < 0.3),
   and the extra turns cost about what Sonnet's cheaper output saved.
 - `router.settleTurns` (3, 0.3.11) — after a model switch on a warm cache, no switch back for this many
-  turns: each switch rewrites the cache and drops the reasoning kept so far (Opus 5.5 and Sonnet 5.5
-  cannot read each other's thinking). A clear upgrade (P ≥ 0.8), a risky task, a critical budget or a
+  turns: each switch rewrites the cache and drops the reasoning kept so far (Sonnet 5.6 cannot read
+  the thinking of Opus 5.6; on 5.5 neither reads the other's). A clear upgrade (P ≥ 0.8), a risky task, a critical budget or a
   cold cache still switch.
 - Care turns and the warm-cache keep (next version). Evidence: in one session the owner asked for a careful
   analysis, the chat went Opus → Sonnet, then "проверь все очень внимательно" was answered on Sonnet at
@@ -466,7 +478,7 @@ path, first and last entry time, the mod version, counts and dollar sums; no pro
 - `router.lightSubagents` (`shadow` | `on` | `off`, default `on` since 0.3.5), `router.lightBelow` (0.25),
   `router.lightMaxSteps` (80), `models.light` (`claude-haiku-5-5`; a config naming Haiku 4.5 is moved to it) —
   read-only subagents with an easy task on the light model: Haiku 5.5 costs $0.10/$0.50 per MTok with cache
-  reads at $0.01 under a 100K-token prompt and $0.50/$2.50, $0.05 above (Sonnet 5.5: $2/$10, $0.10), and
+  reads at $0.01 under a 100K-token prompt and $0.50/$2.50, $0.05 above (Sonnet 5.6: $2/$10, $0.10), and
   reading is where subagents spend. It takes the chosen effort. In `shadow` the mod only records what it
   would have chosen (`light`, `lightApplied: false`); `node scripts/monitor.mjs` prints what those
   subagents would have cost on Haiku.

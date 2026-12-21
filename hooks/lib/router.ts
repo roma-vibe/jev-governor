@@ -1,5 +1,5 @@
 // The routing policy: which questions Jev is asked and how its answers turn
-// into a tier (Sonnet 5.5 / Opus 5.5) and an effort level. Pure: no engine
+// into a tier (Sonnet 5.6 / Opus 5.6) and an effort level. Pure: no engine
 // interface, no I/O.
 //
 // The physics it follows:
@@ -8,7 +8,7 @@
 //   changes where that is free (no warm cache: session start, after a
 //   compaction, after idling past the cache TTL) or cheap (small context),
 //   except for a confident upgrade, where quality wins.
-// - Effort changes keep the cache on Opus 5.5 / Sonnet 5.5, so effort is the
+// - Effort changes keep the cache on Opus 5.6 / Sonnet 5.6, so effort is the
 //   per-turn dial.
 // - A subagent starts with an empty context, so its model is free to choose.
 // - Asymmetric thresholds: upgrading for quality is easy, downgrading needs
@@ -22,9 +22,9 @@ import { EFFORTS, type Effort, type GovernorConfig, type Tier } from './types.ts
 
 export const TIER_CRITERIA: Record<Tier, string> = {
   standard:
-    'Sonnet 5.5 is enough: routine coding with clear requirements, edits in one area, running tests or commands, searching code, explanations, refactors following an obvious pattern, small fixes with a known cause',
+    'Sonnet 5.6 is enough: routine coding with clear requirements, edits in one area, running tests or commands, searching code, explanations, refactors following an obvious pattern, small fixes with a known cause',
   strong:
-    'Needs Opus 5.5: debugging with an unclear root cause, architecture or design decisions, subtle concurrency, security or data-integrity issues, large multi-module changes, ambiguous or conflicting requirements, work where a wrong answer is expensive',
+    'Needs Opus 5.6: debugging with an unclear root cause, architecture or design decisions, subtle concurrency, security or data-integrity issues, large multi-module changes, ambiguous or conflicting requirements, work where a wrong answer is expensive',
 };
 
 export const EFFORT_CRITERIA = [
@@ -325,7 +325,7 @@ export const DEFAULT_TURN: TurnProfile = { output: 4_000, cacheWrite: 15_000 };
  * cost: the first request on the new model writes the whole context to its
  * cache, where staying would have read it (or, with a cold cache, written it
  * on the old model). The gain: every later turn's output and new cache writes
- * priced on the new model; cache reads cost the same on Opus and Sonnet 5.5.
+ * priced on the new model; cache reads cost the same on Opus and Sonnet 5.6.
  * Positive gain = the new model is cheaper per turn.
  */
 export function switchEconomics(

@@ -3,10 +3,13 @@
 // - result previews: Jev sees the start and end of each tool output
 //   (`resultPreviewChars`, 0 = upstream behaviour), not only its length;
 // - `limitPruning`: puts calls back until at most `maxPruneRatio` is removed.
+// - account for image results by count and estimated tokens, without copying media.
+// - keep the assistant handle when only an outcome mirrored on a tool use changes.
 
+import { imageChars, imageNote, images } from './images.ts';
 import { noulAnswer } from './request.ts';
 import { fitState } from './fit.ts';
-import { collectToolCalls, estimateTokens } from './state.ts';
+import { collectToolCalls, DEFAULT_EVIDENCE_CHARS, estimateTokens } from './state.ts';
 import type {
   CallAnswer,
   CallDecision,
@@ -25,6 +28,7 @@ export const DEFAULT_OPTIONS: ResolvedCompactOptions = {
   goal: '',
   keepThreshold: 0.5,
   preserveRecentMessages: 6,
+  evidenceChars: DEFAULT_EVIDENCE_CHARS,
   maxStateTokens: 25_000,
   maxRequestTokens: 30_000,
   truncateHeadChars: 300,
@@ -40,6 +44,7 @@ function finite(value: number | undefined, fallback: number): number {
 
 export function resolveOptions(options: CompactOptions = {}): ResolvedCompactOptions {
   return {
+    evidenceChars: Math.max(0, finite(options.evidenceChars, DEFAULT_EVIDENCE_CHARS)),
     goal: options.goal ?? DEFAULT_OPTIONS.goal,
     keepThreshold: finite(options.keepThreshold, DEFAULT_OPTIONS.keepThreshold),
     preserveRecentMessages: Math.max(
@@ -67,14 +72,15 @@ export function resolveOptions(options: CompactOptions = {}): ResolvedCompactOpt
 
 /** The two `noul` questions asked about one call: keep the call, keep its result. */
 export function questionsFor(call: ToolCall): JevQuestions {
+  const media = call.images ? ', ' + imageNote(call.images) : '';
   return {
     [`call_${call.id}`]: {
       type: 'noul',
-      instructions: `Tool call ${call.id} (${call.tool}) should stay in the history: knowing this call was made, with its input, still matters for what the assistant does next`,
+      instructions: `Tool call ${call.id} (${call.tool}${media}) should stay in the history: knowing this call was made, with its input, still matters for what the assistant does next`,
     },
     [`result_${call.id}`]: {
       type: 'noul',
-      instructions: `The full output of tool call ${call.id} (${call.tool}, ${call.resultChars} chars) should stay in the history verbatim: the assistant still needs its contents and re-running the tool would not do`,
+      instructions: `The full output of tool call ${call.id} (${call.tool}${media}, ${call.resultChars} chars) should stay in the history verbatim: the assistant still needs its contents and re-running the tool would not do`,
     },
   };
 }
@@ -112,11 +118,15 @@ export function batchCalls(
 }
 
 export function decideCall(
-  call: Pick<ToolCall, 'id' | 'tool' | 'pinned'>,
+  call: Pick<ToolCall, 'id' | 'tool' | 'pinned' | 'images'>,
   answer: CallAnswer,
   options: Pick<ResolvedCompactOptions, 'keepThreshold'>,
 ): CallDecision {
   const base = { id: call.id, tool: call.tool, ...answer };
+  // A text-only truncation cannot preserve media. Keep the whole row if its input is needed.
+  if (call.images && !call.pinned && answer.keepCall >= options.keepThreshold) {
+    return { ...base, action: 'keep', reason: 'kept' };
+  }
   if (call.pinned) return { ...base, action: 'keep', reason: 'pinned' };
   if (answer.keepResult >= options.keepThreshold) {
     return { ...base, action: 'keep', reason: 'kept' };
@@ -173,8 +183,14 @@ export function applyDecisions(
   }
   const kept: Message[] = [];
   for (const message of messages) {
+    // On a handled assistant row tool.text merely mirrors the user-side result.
+    // Its truncation changes the result row alone. Rebuilding the call gives
+    // the assistant a new UUID and timestamp in the chat.
     const touched =
-      message.toolUses.some((tool) => actions.has(tool.tool_use_id)) ||
+      message.toolUses.some((tool) => {
+        const action = actions.get(tool.tool_use_id);
+        return action === 'drop_call' || (action === 'drop_result' && !('handle' in message));
+      }) ||
       (message.toolResults ?? []).some((result) => actions.has(result.tool_use_id));
     if (!touched) {
       kept.push(message);
@@ -247,7 +263,7 @@ export function messageChars(message: Message): number {
       total += 20;
     }
   }
-  for (const result of message.toolResults ?? []) total += result.text.length;
+  for (const result of message.toolResults ?? []) total += result.text.length + imageChars(images(result));
   return total;
 }
 
@@ -274,13 +290,13 @@ function inputChars(input: Record<string, unknown>): number {
 export function limitPruning(
   messages: readonly Message[],
   result: CompactResult,
-  options: { maxPruneRatio: number } & Partial<Pick<ResolvedCompactOptions, 'preserveRecentMessages' | 'truncateHeadChars'>>,
+  options: { maxPruneRatio: number } & Partial<Pick<ResolvedCompactOptions, 'preserveRecentMessages' | 'truncateHeadChars' | 'evidenceChars'>>,
 ): CompactResult {
   const { charsBefore } = result.stats;
   const max = options.maxPruneRatio;
   if (!(max < 1) || charsBefore === 0 || reductionRatio(result) <= max) return result;
   const resolved = resolveOptions(options);
-  const calls = collectToolCalls(messages, resolved.preserveRecentMessages);
+  const calls = collectToolCalls(messages, resolved.preserveRecentMessages, resolved.evidenceChars);
   const byId = new Map(calls.map((call) => [call.id, call]));
   const resultText = new Map<string, string>();
   for (const message of messages) {
@@ -290,7 +306,7 @@ export function limitPruning(
     const call = byId.get(decision.id);
     if (!call) return 0;
     const text = resultText.get(call.tool_use_id) ?? '';
-    if (decision.action === 'drop_call') return inputChars(call.input) + text.length;
+    if (decision.action === 'drop_call') return inputChars(call.input) + text.length + imageChars(call.images);
     if (decision.action === 'drop_result') {
       return text.length - truncatedResultText(text, call.isError, resolved.truncateHeadChars).length;
     }
@@ -361,7 +377,7 @@ export async function compact(
 ): Promise<CompactResult> {
   const started = Date.now();
   const resolved = resolveOptions(options);
-  const calls = collectToolCalls(messages, resolved.preserveRecentMessages);
+  const calls = collectToolCalls(messages, resolved.preserveRecentMessages, resolved.evidenceChars);
   const candidates = calls.filter((call) => !call.pinned);
   const charsBefore = messages.reduce((sum, message) => sum + messageChars(message), 0);
 

@@ -22,6 +22,7 @@ import { escalationNote, noteFailures, parseFailures, recheckNote, suspectCases,
 import { capBlocks } from './lib/injectcap.ts';
 import { newCheckpoint, noteOwnerMessage, noteSpawn, ownerAway, takeCheckpoint } from './lib/checkpoint.ts';
 import { addRules, newOwnerRules, withOwnerRules } from './lib/ownerrules.ts';
+import { parseVerifyArg, verifyBlock, withVerify } from './lib/verify.ts';
 import {
   attachedPrompt,
   BRIEF_MARKER,
@@ -41,9 +42,9 @@ import {
   type CapsuleMeta,
 } from './lib/capsule.ts';
 import { planFolds, runCompaction, summarizeCompaction } from './lib/compaction/adapter.ts';
-import { messageChars } from './lib/compaction/compact.ts';
-import { carryQueued, ownerStats, queuedOwnerTexts, type QueuedOwnerText } from './lib/compaction/owner.ts';
-import { applyFolds, DEFAULT_FOLD_OPTIONS, foldArchiveText, foldFileName, foldKeeps, foldStats, type FoldOptions } from './lib/compaction/fold.ts';
+import { indexImages, imageTotals } from './lib/compaction/images.ts';
+import { carryQueued, ownerStats, OwnerDeliveries } from './lib/compaction/owner.ts';
+import { applyFolds, DEFAULT_FOLD_OPTIONS, FoldDates, foldArchiveText, foldFileName, foldKeeps, foldStats, hiddenFolds, type FoldOptions } from './lib/compaction/fold.ts';
 import { resolveLang, systemLocales } from './lib/lang.ts';
 import { coderOf, executorsGuide, executorsInFile, modeToSend, parseChatExecutors, readChatExecutors, standInOf, standsIn, type StandIn } from './lib/executors.ts';
 import { expandHome, isExcluded, parseChatFable, readChatFable, resolveConfig, withPathOverrides } from './lib/config.ts';
@@ -904,7 +905,7 @@ async function decideMainTurn($: EngineInterface, text: string, owner: boolean):
     project: S.project,
     latest_user_request: clip(text, 3000, 600),
     recent_conversation: recentHistory(messages, { maxTokens: 3500, maxMessages: 14, latest: text }),
-    current_model: fable !== undefined ? modelLabel(fable) : current === 'strong' ? 'Opus 5.5' : 'Sonnet 5.5',
+    current_model: fable !== undefined ? modelLabel(fable) : modelLabel(S.cfg.models[current === 'strong' ? 'strong' : 'standard']),
   };
   const asked = await askJev($, state, mainQuestions(fable !== undefined));
   const signals = asked ? readSignals(asked.response.answers, fable !== undefined) : undefined;
@@ -1815,12 +1816,52 @@ async function archivePruned(
   };
 }
 
-/** The owner's messages typed mid-turn in the main conversation (the API form shows them); none when unreadable. */
-async function queuedOwner($: EngineInterface): Promise<QueuedOwnerText[]> {
+const ownerDeliveries = new OwnerDeliveries();
+let foldDates = new FoldDates();
+// A compact_boundary re-appends old rows under the same doors as a fresh turn.
+const reinstalling = new Set<string | undefined>();
+
+/** A text-only projection of a mixed row could lose its images or tool blocks. */
+function dateDialog(stored: Awaited<ReturnType<EngineInterface['session']['append']>>, agentId?: string): void {
+  const { message } = stored;
+  if (!message?.role || message.content.length !== 1 || reinstalling.has(agentId)) return;
+  if (!active() || shadow() || !S.cfg.compaction.enabled || !S.cfg.compaction.fold) return;
+  const [block] = message.content;
+  if (block?.type === 'text' && typeof block.text === 'string') foldDates.record(message.role, block.text, stored.uuid, agentId);
+}
+
+/** Supplement the compact hook's rows with normalized blocks. Never log the payload or an engine error quoting it. */
+async function compactionApi($: EngineInterface, agentId?: string): Promise<unknown> {
   try {
-    return queuedOwnerTexts(await $.session.messages({ as: 'api' }));
+    const api = await $.session.messages({ as: 'api', ...(agentId === undefined ? {} : { agentId }) });
+    if (Array.isArray(api)) return api;
+    await ledger($, { kind: 'error', agentId, error: 'compaction: session.messages API read denied or invalid' });
   } catch {
-    return [];
+    await ledger($, { kind: 'error', agentId, error: 'compaction: session.messages API read failed' });
+  }
+  return [];
+}
+
+/** Queue context for this loop without rebuilding a visible chat row. */
+async function hiddenContext($: EngineInterface, text: string, agentId?: string): Promise<boolean> {
+  try {
+    const stored = await $.session.append({
+      message: { type: 'user', content: [{ type: 'text', text }] },
+      ...(agentId === undefined ? {} : { agentId }),
+    });
+    return stored.message?.isMeta === true && stored.message.content[0]?.text === text;
+  } catch {
+    return false;
+  }
+}
+
+/** A native summary may omit the result that carried an actual queued_command. */
+async function restoreDeliveries($: EngineInterface, messages: readonly Message[]): Promise<void> {
+  const missing = ownerDeliveries.missing(messages);
+  if (!missing.length) return;
+  const note = '[jev-governor] Earlier owner messages from this turn, in order.\n' + missing.join('\n\n');
+  if (!await hiddenContext($, note)) {
+    await ledger($, { kind: 'error', error: 'compaction: could not restore queued owner context' });
   }
 }
 
@@ -1831,18 +1872,23 @@ async function queuedOwner($: EngineInterface): Promise<QueuedOwnerText[]> {
  * what a compaction left). Jev keeps what the work still depends on; every other candidate keeps
  * its first lines and points at its full text under outputs/<session>/folded/, which the model
  * reads back when it needs it (a message whose file could not be written stays whole).
+ * A handle always means the original, in full. Without one the engine creates a new visible
+ * message. Only replace an archived standalone row with an accepted, hidden plugin note.
  */
 async function foldDialog(
   $: EngineInterface,
   messages: readonly Message[],
   asker: JevAsker,
-  keepTurns: number,
+  size: { charsBefore: number; charsAfter: number },
+  minimum: number,
+  agentId?: string,
 ): Promise<{ messages: Message[]; folded?: NonNullable<LedgerEntry['compaction']>['folded'] }> {
   const k = S.cfg.compaction;
   const previewFilter = (text: string): string => redact(text).text;
   const options: FoldOptions = {
     ...DEFAULT_FOLD_OPTIONS,
-    keepTurns,
+    keepTurns: k.foldKeepTurns,
+    observedAt: (message) => foldDates.lookup(message, agentId),
     preserveRecentMessages: k.preserveRecentMessages,
     maxRequestTokens: k.maxRequestTokens,
     previewFilter,
@@ -1852,6 +1898,7 @@ async function foldDialog(
     asker,
     {
       preserveRecentMessages: k.preserveRecentMessages,
+      evidenceChars: k.evidenceChars,
       truncateHeadChars: k.truncateHeadChars,
       maxStateTokens: k.maxStateTokens,
       maxRequestTokens: k.maxRequestTokens,
@@ -1877,10 +1924,19 @@ async function foldDialog(
       }),
   );
   const out = applyFolds(messages, decisions, paths, options.headChars);
-  const stats = foldStats(decisions, messages, out);
+  const { charsBefore, charsAfter } = size;
+  const plan = hiddenFolds(messages, out, k.maxPruneRatio * charsBefore - (charsBefore - charsAfter));
+  let applied = false;
+  if (plan.note && charsBefore > 0 && (charsBefore - (charsAfter - plan.saved)) / charsBefore >= minimum) {
+    applied = await hiddenContext($, plan.note, agentId);
+    if (applied) {
+      for (const message of plan.omitted) foldDates.forget(message, agentId);
+    } else await ledger($, { kind: 'error', agentId, error: 'fold: hidden note refused, original messages retained' });
+  }
+  const stats = foldStats(decisions, messages, applied ? out : messages);
   return {
-    messages: out,
-    folded: { candidates: stats.candidates, folded: stats.folded, chars: stats.charsSaved, requests, byKind: stats.byKind, keeps: foldKeeps(decisions) },
+    messages: applied ? plan.kept : [...messages],
+    folded: { candidates: stats.candidates, folded: stats.folded, chars: applied ? plan.saved : 0, requests, byKind: stats.byKind, keeps: foldKeeps(decisions) },
   };
 }
 
@@ -2841,7 +2897,16 @@ async function withCorp<E extends { text: string; context?: readonly string[] }>
   S.corpTried = e.text;
   const started = Date.now();
   const given = [...new Set([...S.corp.given, ...shownIds(notes)])];
-  const entry = (ok: boolean, more: { facts?: number; chars?: number; error?: string; requestId?: string; dropped?: number; files?: number; areas?: number } = {}) =>
+  const warn = async (answered: boolean) => {
+    if (S.corp.warned) return;
+    S.corp.warned = true;
+    const message = answered
+      ? L('Corporation ответила с ограничениями. Проверьте её настройки.', 'Corporation returned a degraded response. Check its settings.')
+      : L('Corporation не ответила. Работа продолжается без её рекомендаций.', 'Corporation did not answer. Continuing without its advice.');
+    $.ui.toast(`jev-governor: ${message}`, { timeoutMs: 9000 });
+    await saveCorp($);
+  };
+  const entry = (ok: boolean, more: { status?: string; degraded?: string; facts?: number; chars?: number; error?: string; requestId?: string; dropped?: number; files?: number; areas?: number } = {}) =>
     ledger($, {
       kind: 'memory',
       scope: 'main',
@@ -2855,6 +2920,8 @@ async function withCorp<E extends { text: string; context?: readonly string[] }>
         chars: more.chars ?? 0,
         ms: Date.now() - started,
         consulted: true,
+        status: more.status || (ok ? 'unknown' : 'unavailable'),
+        degraded: more.degraded ?? '',
         why,
         ...(detail ? { detail } : {}),
         given: given.length,
@@ -2878,6 +2945,7 @@ async function withCorp<E extends { text: string; context?: readonly string[] }>
     const consulted = response.ok ? parseConsult(response.text) : undefined;
     if (!consulted) {
       await saveRequest($, undefined);
+      await warn(false);
       await entry(false, { error: `HTTP ${response.status}` });
       return e;
     }
@@ -2886,11 +2954,13 @@ async function withCorp<E extends { text: string; context?: readonly string[] }>
     const block = corpBlock({ ...consulted, text: cut.text }, c.maxChars);
     recordConsult(S.corp, { now: Date.now(), mainTurns: S.mainTurns, task: ownerPart(e.text) || task, ids: idsIn(block), text: block });
     await saveCorp($);
-    await entry(true, { facts: consulted.facts, chars: block.length, requestId: requestId(consulted.requestId), dropped: cut.dropped, files: area.files?.length, areas: area.areas?.length });
+    if (consulted.degraded) await warn(true);
+    await entry(true, { status: consulted.status, degraded: consulted.degraded, facts: consulted.facts, chars: block.length, requestId: requestId(consulted.requestId), dropped: cut.dropped, files: area.files?.length, areas: area.areas?.length });
     return { ...e, context: [...(e.context ?? []), block] };
   } catch (error) {
     await saveRequest($, undefined);
-    await entry(false, { error: errorText(error) });
+    await warn(false);
+    await entry(false, { error: redact(errorText(error)).text });
     return e;
   }
 }
@@ -3848,6 +3918,25 @@ async function criticCommand($: EngineInterface, arg: string): Promise<string> {
   return `${state()} ${L('Со следующего сообщения.', 'From the next message.')}${held}`;
 }
 
+/**
+ * `/jevg verify on|off`: the verification rules (lib/verify.ts) for every session, written to the
+ * settings (`verification.enabled`). `/jevg verify` shows the state.
+ */
+async function verifyCommand($: EngineInterface, arg: string): Promise<string> {
+  await loadConfig($, true);
+  const state = (): string =>
+    S.cfg.verification.enabled
+      ? L(`Правила проверки: ВКЛЮЧЕНЫ во всех сессиях (стандарт ${S.cfg.verification.standard || '—'}). Выключить: /jevg verify off.`, `Verification rules: ON in every session (standard ${S.cfg.verification.standard || '—'}). Switch off: /jevg verify off.`)
+      : L('Правила проверки: выключены. Включить: /jevg verify on.', 'Verification rules: off. Switch on: /jevg verify on.');
+  const ask = parseVerifyArg(arg);
+  if (ask === undefined) return `${state()}\nUsage: /jevg verify on|off`;
+  if (ask === 'show') return state();
+  S.cfg = { ...S.cfg, verification: { ...S.cfg.verification, enabled: ask === 'on' } };
+  await saveConfig($);
+  await ledger($, { kind: 'chat', text: `/jevg verify ${ask}`, reasons: [`verify ${ask}`] });
+  return `${state()} ${L('Со следующего сообщения и для новых субагентов.', 'From the next message and for new subagents.')}`;
+}
+
 async function statusReport($: EngineInterface): Promise<string> {
   const budget = await pressureNow($);
   const cfg = S.cfg;
@@ -3859,6 +3948,7 @@ async function statusReport($: EngineInterface): Promise<string> {
       : []),
     ...(S.chat.corpOff ? [L('Corpags выключен в этом чате (/jevg corp on)', 'Corpags is off in this chat (/jevg corp on)')] : []),
     ...(S.chat.criticOff ? [L('Критик выключен в этом чате (/jevg critic on)', 'The critic is off in this chat (/jevg critic on)')] : []),
+    L(`Правила проверки: ${cfg.verification.enabled ? 'вкл' : 'выкл'} (/jevg verify on|off)`, `Verification rules: ${cfg.verification.enabled ? 'on' : 'off'} (/jevg verify on|off)`),
     ...(S.critic.pending && criticOn() ? [L('Критик: ждёт решения владельца, работа держится (/jevg critic)', "Critic: waiting for the owner's decision, work is held (/jevg critic)")] : []),
     ...(cfg.fable.enabled
       ? [
@@ -3880,8 +3970,8 @@ async function statusReport($: EngineInterface): Promise<string> {
     `${registryLine()} (/jevg agents)`,
     `data: ${S.data}`,
     L(
-      'commands: /jevg status | on | off | chat on|off|fable[:effort]|fable:call|default|auto | idle on|off | corp [on|off] | critic [on|off] | memory [on|off|save|test] | ui | reload | fresh [--brief|--nobrief] [фокус] | getctx [--brief|--nobrief] [фокус] | ctx [list|<id>]',
-      'commands: /jevg status | on | off | chat on|off|fable[:effort]|fable:call|default|auto | idle on|off | corp [on|off] | critic [on|off] | memory [on|off|save|test] | ui | reload | fresh [--brief|--nobrief] [focus] | getctx [--brief|--nobrief] [focus] | ctx [list|<id>]',
+      'commands: /jevg status | on | off | chat on|off|fable[:effort]|fable:call|default|auto | idle on|off | corp [on|off] | critic [on|off] | verify [on|off] | memory [on|off|save|test] | ui | reload | fresh [--brief|--nobrief] [фокус] | getctx [--brief|--nobrief] [фокус] | ctx [list|<id>]',
+      'commands: /jevg status | on | off | chat on|off|fable[:effort]|fable:call|default|auto | idle on|off | corp [on|off] | critic [on|off] | verify [on|off] | memory [on|off|save|test] | ui | reload | fresh [--brief|--nobrief] [focus] | getctx [--brief|--nobrief] [focus] | ctx [list|<id>]',
     ),
   ];
   return lines.join('\n');
@@ -3928,12 +4018,12 @@ async function bindSession($: EngineInterface, starting: boolean): Promise<void>
     await $.command.register({
       name: 'jevg',
       description: L(
-        'jev-governor: status, on, off, chat on|off (this chat only), chat fable[:effort]|fable:call|default|auto (Fable in this chat: everything, on call, none), idle on|off (compact after a pause in this chat), corp on|off (Corpags in this chat), critic on|off (the critic in this chat), agents [merge], ui, reload; fresh — продолжить в этом окне с чистым чатом и капсулой; getctx — капсула для нового чата, ctx — подключить её',
-        'jev-governor: status, on, off, chat on|off (this chat only), chat fable[:effort]|fable:call|default|auto (Fable in this chat: everything, on call, none), idle on|off (compact after a pause in this chat), corp on|off (Corpags in this chat), critic on|off (the critic in this chat), agents [merge], ui, reload; fresh — continue in this window with a clean chat and a capsule; getctx — a capsule for a new chat; ctx — attach it',
+        'jev-governor: status, on, off, chat on|off (this chat only), chat fable[:effort]|fable:call|default|auto (Fable in this chat: everything, on call, none), idle on|off (compact after a pause in this chat), corp on|off (Corpags in this chat), critic on|off (the critic in this chat), verify on|off (verification rules, every session), agents [merge], ui, reload; fresh — продолжить в этом окне с чистым чатом и капсулой; getctx — капсула для нового чата, ctx — подключить её',
+        'jev-governor: status, on, off, chat on|off (this chat only), chat fable[:effort]|fable:call|default|auto (Fable in this chat: everything, on call, none), idle on|off (compact after a pause in this chat), corp on|off (Corpags in this chat), critic on|off (the critic in this chat), verify on|off (verification rules, every session), agents [merge], ui, reload; fresh — continue in this window with a clean chat and a capsule; getctx — a capsule for a new chat; ctx — attach it',
       ),
       argumentHint: L(
-        '[status|on|off|chat on|off|fable[:effort]|fable:call|default|auto|idle on|off|corp [on|off]|critic [on|off]|agents [merge]|ui|reload|fresh [фокус]|getctx [фокус]|ctx [list|id]]',
-        '[status|on|off|chat on|off|fable[:effort]|fable:call|default|auto|idle on|off|corp [on|off]|critic [on|off]|agents [merge]|ui|reload|fresh [focus]|getctx [focus]|ctx [list|id]]',
+        '[status|on|off|chat on|off|fable[:effort]|fable:call|default|auto|idle on|off|corp [on|off]|critic [on|off]|verify [on|off]|agents [merge]|ui|reload|fresh [фокус]|getctx [фокус]|ctx [list|id]]',
+        '[status|on|off|chat on|off|fable[:effort]|fable:call|default|auto|idle on|off|corp [on|off]|critic [on|off]|verify [on|off]|agents [merge]|ui|reload|fresh [focus]|getctx [focus]|ctx [list|id]]',
       ),
     });
     $.clock.every(8000, () => {
@@ -3975,6 +4065,9 @@ async function rebindConversation($: EngineInterface): Promise<void> {
 
 /** Per-conversation state back to a new conversation's (what `/jevg fresh` set up to attach stays). */
 function resetConversation(): void {
+  ownerDeliveries.reset();
+  foldDates = new FoldDates();
+  reinstalling.clear();
   S.idleTimer?.cancel();
   S.idleTimer = undefined;
   S.handoff?.timer?.cancel();
@@ -4686,6 +4779,7 @@ export const register: Register = (on) => {
     if (sub === 'chat' || sub === 'idle') return { text: await chatCommand($, sub, raw.slice(sub.length).trim().toLowerCase()) };
     if (sub === 'corp') return { text: await corpCommand($, raw.slice(sub.length).trim()) };
     if (sub === 'critic') return { text: await criticCommand($, raw.slice(sub.length).trim()) };
+    if (sub === 'verify') return { text: await verifyCommand($, raw.slice(sub.length).trim()) };
     if (sub === 'memory') return { text: await memoryCommand($, raw.slice(sub.length).trim().toLowerCase()) };
     if (sub === 'agents') return { text: await agentsCommand($, raw.slice(sub.length).trim().toLowerCase()) };
     if (arg === 'ui') return { text: await startUi($) };
@@ -4704,9 +4798,11 @@ export const register: Register = (on) => {
 
   on('turn.start', async ($, e, next) => {
     await ensureInit($);
+    reinstalling.delete(e.agentId);
     // Since 2.1.299 the event also fires for subagents and teammates (`e.agentId`). Theirs is not
     // the chat's turn: it must not replace `S.turn`, count as a main turn or stop the idle timer.
     if ((e as { agentId?: string }).agentId !== undefined) return next(e);
+    ownerDeliveries.reset();
     S.idleTimer?.cancel();
     S.idleTimer = undefined;
     S.mainTurns++;
@@ -4738,6 +4834,7 @@ export const register: Register = (on) => {
 
   on('turn.step', async function* ($, e, next) {
     await ensureInit($);
+    reinstalling.delete(e.agentId);
     // Every request's usage is summed here: what turn.complete reports starts over at a compaction inside the turn.
     const key = stepKey(e.turnId, e.agentId);
     const counted = async function* (x: typeof e) {
@@ -5223,7 +5320,7 @@ export const register: Register = (on) => {
     noteSpawn(S.checkpoint);
     // Every way out of this hook starts the agent through here: the limit counts it from then on.
     const next = async (input: typeof e): Promise<Awaited<ReturnType<typeof nextSpawn>>> => {
-      const started = await nextSpawn(rules ? { ...input, prompt: withOwnerRules(input.prompt, S.ownerRules, S.cfg.ownerRules, Date.now()) } : input);
+      const started = await nextSpawn(rules ? { ...input, prompt: withVerify(withOwnerRules(input.prompt, S.ownerRules, S.cfg.ownerRules, Date.now()), S.cfg.verification) } : input);
       rememberAgent(S.requests, started.agentId, req);
       agentStarted(e.tool_use_id, e, started);
       return started;
@@ -5507,8 +5604,34 @@ export const register: Register = (on) => {
     return result;
   });
 
+  on('session.append', { door: 'compaction' }, async ($, e, next) => {
+    if (e.message.name === 'compact_boundary') reinstalling.add(e.agentId);
+    return next(e);
+  });
+
+  on('session.append', { door: 'response' }, async ($, e, next) => {
+    const stored = await next(e);
+    dateDialog(stored, e.agentId);
+    return stored;
+  });
+
+  on('session.append', { door: 'prompt' }, async ($, e, next) => {
+    const stored = await next(e);
+    dateDialog(stored, e.agentId);
+    return stored;
+  });
+
+  on('session.append', { door: 'delivery' }, async ($, e, next) => {
+    const stored = await next(e);
+    if (e.agentId === undefined && !reinstalling.has(e.agentId) && stored.message?.name === 'queued_command' && active() && !shadow() && S.cfg.compaction.enabled) {
+      ownerDeliveries.delivery(stored.message.content);
+    }
+    return stored;
+  });
+
   on('session.append', { door: 'tool-result' }, async ($, e, next) => {
     await ensureInit($);
+    if (e.agentId === undefined && !reinstalling.has(e.agentId) && active() && !shadow() && S.cfg.compaction.enabled) ownerDeliveries.result(e.message.content);
     if (!active() || !S.cfg.trim.enabled) return next(e);
     let changed = false;
     const content: Record<string, unknown>[] = [];
@@ -5585,7 +5708,9 @@ export const register: Register = (on) => {
       const critic = typed ? criticTurn($, x.text) : undefined;
       const out = await capInjected($, x, await withLaterCorp($, await withRecall($, x, kind), kind, typed));
       const block = await critic;
-      return block ? { ...out, context: [...(out.context ?? []), block] } : out;
+      const rules = typed && active() && !shadow() ? verifyBlock(S.cfg.verification) : undefined;
+      const extra = [...(rules ? [rules] : []), ...(block ? [block] : [])];
+      return extra.length ? { ...out, context: [...(out.context ?? []), ...extra] } : out;
     };
     if (!S.cfg.enabled || !S.cfg.handoff.enabled || !S.data || e.text.includes(BRIEF_MARKER)) return next(await recall(e));
     const ref = CTX_REF.exec(e.text)?.[1];
@@ -5706,11 +5831,13 @@ export const register: Register = (on) => {
     };
     let fallback = '';
     try {
-      // A message the owner typed mid-turn rides beside a tool result, outside `text`: carried into it.
-      const carry = carryQueued(e.messages, e.agentId === undefined ? await queuedOwner($) : []);
+      const api = await compactionApi($, e.agentId);
+      indexImages(e.messages, api);
+      const carry = carryQueued(e.messages, e.agentId === undefined ? ownerDeliveries.read(api, e.messages) : []);
       const { result, messages: pruned0 } = await runCompaction(carry.messages, asker, {
         keepThreshold: k.keepThreshold,
         preserveRecentMessages: k.preserveRecentMessages,
+        evidenceChars: k.evidenceChars,
         truncateHeadChars: k.truncateHeadChars,
         maxStateTokens: k.maxStateTokens,
         maxRequestTokens: k.maxRequestTokens,
@@ -5730,20 +5857,24 @@ export const register: Register = (on) => {
               ? 'window'
               : 'engine';
       // Then the old dialog text.
+      const minimum =
+        reason === 'return' ? k.onReturnMinReduction : reason === 'threshold' ? k.thresholdMinReduction : k.minReductionRatio;
       let messages: readonly Message[] = pruned0;
       let folded: NonNullable<LedgerEntry['compaction']>['folded'];
       if (k.fold) {
         try {
-          ({ messages, folded } = await foldDialog($, pruned0, asker, k.foldKeepTurns));
+          ({ messages, folded } = await foldDialog($, pruned0, asker, result.stats, minimum, e.agentId));
         } catch (error) {
           await ledger($, { kind: 'error', error: `fold: ${errorText(error)}` });
         }
       }
-      const charsAfter = folded?.folded ? messages.reduce((sum, message) => sum + messageChars(message), 0) : result.stats.charsAfter;
+      const charsAfter = result.stats.charsAfter - (folded?.chars ?? 0);
       const { charsBefore } = result.stats;
       const ratio = charsBefore === 0 ? 0 : (charsBefore - charsAfter) / charsBefore;
       const summary = summarizeCompaction(result, folded ? { folded: folded.folded, requests: folded.requests, ratio } : undefined);
+      const media = imageTotals(e.messages);
       const stats = {
+        ...(media.count ? { images: { before: media, after: imageTotals(messages) } } : {}),
         charsBefore,
         charsAfter,
         ratio,
@@ -5755,8 +5886,6 @@ export const register: Register = (on) => {
         ...(e.agentId === undefined && S.compactVia ? { via: S.compactVia } : {}),
         trigger: e.trigger,
       };
-      const minimum =
-        reason === 'return' ? k.onReturnMinReduction : reason === 'threshold' ? k.thresholdMinReduction : k.minReductionRatio;
       if (ratio >= minimum) {
         // A carried message the compaction left as it was is the engine's own again (attachment and all).
         let kept: readonly Message[] = carry.restore(messages);
@@ -5774,6 +5903,7 @@ export const register: Register = (on) => {
             await ledger($, { kind: 'error', error: `archive: ${errorText(error)}` });
           }
         }
+        if (installed) await restoreDeliveries($, kept);
         if (installed) S.route.compactedAt = Math.round((S.route.compactedAt ?? 0) * (1 - ratio)) || undefined;
         markFree();
         await ledger($, {
@@ -5801,7 +5931,10 @@ export const register: Register = (on) => {
     }
     $.ui.log(`jev-governor: built-in compaction (${fallback})`);
     const result = await next(e);
-    if (result.messages) markFree();
+    if (result.messages) {
+      if (e.agentId === undefined) await restoreDeliveries($, result.messages);
+      markFree();
+    }
     return result;
   });
 };

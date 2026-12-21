@@ -10,6 +10,7 @@ import {
   batchFolds,
   collectFoldCandidates,
   DEFAULT_FOLD_OPTIONS,
+  FoldDates,
   FOLD_MARK,
   foldedText,
   foldFileName,
@@ -17,6 +18,7 @@ import {
   foldKeeps,
   foldStats,
   headOf,
+  hiddenFolds,
   isPrompt,
   type FoldDecision,
 } from '../hooks/lib/compaction/fold.ts';
@@ -59,6 +61,19 @@ function chat(): Message[] {
 const options = { ...DEFAULT_FOLD_OPTIONS, preserveRecentMessages: 3 };
 
 describe('fold candidates', () => {
+  it('only dates unique live rows in their own conversation', () => {
+    const dates = new FoldDates();
+    const answer = chat()[3]!;
+    dates.record('assistant', answer.text, 'first');
+    const when = dates.lookup(answer);
+    expect(when).toBeDefined();
+    expect(dates.lookup(answer, 'other')).toBeUndefined();
+    dates.record('assistant', answer.text, 'first');
+    expect(dates.lookup(answer)).toBe(when);
+    dates.record('assistant', answer.text, 'second');
+    expect(dates.lookup(answer)).toBeUndefined();
+  });
+
   it('asks about old answers, notifications and pastes; never the newest turns, the first message or short texts', () => {
     const messages = chat();
     const candidates = collectFoldCandidates(messages, options);
@@ -189,5 +204,18 @@ describe('asking Jev', () => {
     const keeps = foldKeeps(decisions);
     expect(keeps).toHaveLength(5);
     expect(keeps[0]).toMatch(/^answer:0\.10:\d+:\d+$/);
+  });
+
+  it('charges only net savings against the budget left after tool pruning', () => {
+    const messages = chat();
+    const decisions = collectFoldCandidates(messages, options).map((c) => ({ ...c, keep: 0.1, fold: true }));
+    const paths = new Map([[3, '/archive/example.md']]);
+    const projected = applyFolds(messages, decisions, paths, options.headChars);
+    const plan = hiddenFolds(messages, projected, Infinity);
+    expect(plan.omitted).toEqual([messages[3]]);
+    expect(plan.saved).toBe(messages[3]!.text.length - plan.note.length);
+    const skipped = hiddenFolds(messages, projected, plan.saved - 1);
+    expect(skipped).toEqual({ kept: messages, omitted: [], saved: 0, note: '' });
+    expect(projected[3]).toBe(messages[3]);
   });
 });

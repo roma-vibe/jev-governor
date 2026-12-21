@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, reactive } from 'vue';
 
+import { modelLabel } from '../../../hooks/lib/providers.ts';
 import { KNOWN_TOOLS, LIMITS, NAME_RE, composePrompt } from '../../../hooks/lib/registry.ts';
 import { EFFORTS } from '../../../hooks/lib/types.ts';
 import type { AgentInput, AgentRecord, SkillInput, SkillRecord } from '../api.ts';
 import { t } from '../i18n/index.ts';
+import { store } from '../store.ts';
 import Modal from './Modal.vue';
 import Toggle from './Toggle.vue';
 
@@ -220,8 +222,8 @@ const counter = (n: number, max: number): string => `${n} / ${max}`;
           <label class="label" for="ae-tier">{{ t('Model') }}</label>
           <select id="ae-tier" v-model="form.tier" class="input">
             <option value="auto">{{ t('Auto (Jev decides)') }}</option>
-            <option value="standard">Sonnet 5.5</option>
-            <option value="strong">Opus 5.5</option>
+            <option value="standard">{{ modelLabel(store.config?.models.standard ?? 'claude-sonnet-5-6') }}</option>
+            <option value="strong">{{ modelLabel(store.config?.models.strong ?? 'claude-opus-5-6') }}</option>
           </select>
         </div>
         <div>

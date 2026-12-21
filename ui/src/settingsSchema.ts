@@ -1,3 +1,4 @@
+import { modelLabel } from '../../hooks/lib/providers.ts';
 import { EFFORTS } from '../../hooks/lib/types.ts';
 import { LANGS, t } from './i18n/index.ts';
 
@@ -22,6 +23,11 @@ export type FieldDef = {
 export type Section = { id: string; title: string; intro?: string; fields: FieldDef[] };
 
 export const effortOptions = EFFORTS.map((e) => ({ value: e, label: e }));
+
+/** Versions the tier lists offer, newest first; the previous one stays so a tier can be moved back. */
+const versions = (ids: string[]) => ids.map((id) => ({ value: id, label: modelLabel(id) }));
+const sonnets = versions(['claude-sonnet-5-6', 'claude-sonnet-5-5']);
+const opuses = versions(['claude-opus-5-6', 'claude-opus-5-5']);
 
 const prob = { kind: 'number', step: 0.05, min: 0, max: 1 } as const;
 
@@ -101,9 +107,9 @@ export function getSections(): Section[] {
         {
           path: 'models.standard',
           label: t('Standard tier (Sonnet)'),
-          kind: 'text',
-          mono: true,
-          help: t('Model for tasks where Sonnet 5.5 is enough. Uses up subscription limits noticeably slower than Opus.'),
+          kind: 'select',
+          options: sonnets,
+          help: t('Model for tasks where Sonnet 5.6 is enough. Uses up subscription limits noticeably slower than Opus.'),
         },
         {
           path: 'router.mainDowngrade',
@@ -114,8 +120,8 @@ export function getSections(): Section[] {
         {
           path: 'models.strong',
           label: t('Strong tier (Opus)'),
-          kind: 'text',
-          mono: true,
+          kind: 'select',
+          options: opuses,
           help: t('Model for hard and risky tasks. Higher quality, limits are used up faster.'),
         },
         {
@@ -150,7 +156,7 @@ export function getSections(): Section[] {
           path: 'router.mainEffort',
           label: t('Choose effort every turn'),
           kind: 'bool',
-          help: t('Jev picks the reasoning depth for each turn. Changing effort does not reset the cache on Opus/Sonnet 5.5, so it is safe. When off, effort stays as it was.'),
+          help: t('Jev picks the reasoning depth for each turn. Changing effort does not reset the cache on Opus/Sonnet 5.6, so it is safe. When off, effort stays as it was.'),
         },
         {
           path: 'router.upgradeAt',
@@ -371,9 +377,9 @@ export function getSections(): Section[] {
         {
           path: 'agents.draftModel',
           label: t('Specialist author model'),
-          kind: 'text',
-          mono: true,
-          help: t('The model that writes drafts of agents and skills. Sonnet 5.5 with low effort is usually enough.'),
+          kind: 'select',
+          options: [...sonnets, ...opuses],
+          help: t('The model that writes drafts of agents and skills. Sonnet 5.6 with low effort is usually enough.'),
         },
         {
           path: 'agents.draftTimeoutMs',
@@ -484,6 +490,16 @@ export function getSections(): Section[] {
           help: t('How many recent messages are never compacted. More is safer for the current work, with smaller savings.'),
         },
         {
+          path: 'compaction.evidenceChars',
+          label: t('Current turn evidence budget'),
+          kind: 'number',
+          step: 1000,
+          min: 0,
+          max: 100_000,
+          unit: t('characters'),
+          help: t('Keep short successful results from described commands in order, counting the input and output together. Zero disables this reservation. Images from the current turn remain protected.'),
+        },
+        {
           path: 'compaction.truncateHeadChars',
           label: t('Length of the kept beginning'),
           kind: 'number',
@@ -539,7 +555,7 @@ export function getSections(): Section[] {
           path: 'compaction.fold',
           label: t('Fold old dialog text at compaction'),
           kind: 'bool',
-          help: t('Compaction itself only prunes tool calls, so in a long chat earlier answers, agent reports, monitor events and long pastes were carried through every compaction and written into the cache again each time. With this on, each compaction folds such messages older than the newest turns to their first lines plus a link to a file with the full text; Claude reads the file when it needs a detail. Jev keeps the messages the current work still relies on. On a long real chat this removed 35–67% of the dialog text per compaction; graded in hindsight, none of 380 folded messages was needed beyond its first lines.'),
+          help: t('For older messages that Jev can shorten, send dated excerpts and archive paths to the model as hidden context. An unknown date or an unavailable archive keeps the original message intact.'),
         },
         {
           path: 'compaction.foldKeepTurns',
@@ -555,7 +571,7 @@ export function getSections(): Section[] {
           path: 'compaction.archive',
           label: t('Save removed content to an archive'),
           kind: 'bool',
-          help: t('Every removed call (input and full output) is saved to a file, and a link to it stays in the context. If an old detail is needed, Claude reads it from the file instead of running it again. Archive reads appear in the journal as output-read. Kept for 7 days, with the same overall limit as trimmed outputs.'),
+          help: t('Save the input and text output of removed calls, including a count and size estimate for images. Shortened results can link to the archive. Reading a file records output-read in the journal.'),
         },
         {
           path: 'compaction.maxPruneRatio',

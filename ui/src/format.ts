@@ -63,7 +63,7 @@ export function fmtAgo(ts: string | null | undefined): string {
   return t('{n} d ago', { n: Math.floor(hours / 24) });
 }
 
-/** `claude-opus-5-5` -> `Opus 5.5`; unknown ids as they are. */
+/** `claude-opus-5-6` -> `Opus 5.6`; unknown ids as they are. */
 export function modelName(model: string | undefined): string {
   if (!model) return '—';
   const m = /(fable|opus|sonnet|haiku)-(\d+)-(\d+)/i.exec(model);

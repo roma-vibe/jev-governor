@@ -29,24 +29,43 @@ with a small "capsule" instead of 400k of history.
 
 ## 1. Pruned, not lost (archive and links during compaction)
 
-Currently compaction through Jev discards old tool calls, and of the
-results it keeps 300 characters and a note "rerun the tool".
+With `compaction.archive` on, each pruned call’s input and text output go to
+`outputs/<session>/pruned/<tool_use_id>.txt` under the trimmed output limits
+(7 days and 200 MB). Images are represented by their count, estimated tokens
+and the original call’s input. Reading an archive records `output-read`.
 
-New mechanics:
+A shortened result includes its archive path. The first rebuilt result can
+also point to `pruned/index.md`, the list of removed calls and their files.
+If all retained results have original handles the index stays on disk.
+The mod leaves untouched chat messages in place.
 
-1. Before returning the compacted history, each pruned call (input and full output)
-   is written to the file `outputs/<session>/pruned/<tool_use_id>.txt`. The same
-   limits apply as for trimmed outputs: 7 days and 200 MB.
-2. In place of the shortened result a link appears: the start of the output plus
-   `[jev-governor: … pruned; full output: <path>]`.
-3. For calls pruned entirely, a list `pruned/index.md` is kept (tool,
-   argument, path). One line in the compacted history points to this list.
-4. Reading these files is allowed without a prompt (like trimmed outputs) and is written to the
-   ledger as `output-read`. These records show how often the model
-   actually needs what was pruned. That is the compaction quality metric.
+### Keeping the evidence of a turn (0.3.48)
 
-Effect: compaction stops being irreversible, so thresholds can be set
-more aggressively, and enabling active mode everywhere becomes safer.
+- A new typed prompt starts a turn. A queued clarification or generated reminder
+  continues it. Current-turn image results and mixed result rows with media
+  keep their engine handles. For an older image the judge can remove the pair
+  or keep it whole. Text truncation cannot carry the image.
+- `compaction.evidenceChars` (24,000, zero disables this reservation) protects
+  successful, nonempty observations up to 2,048 characters from calls with
+  a description. Earliest first, charge both serialized input and output.
+  This keeps positive and negative observations through successive cuts without
+  another model call. Verbose dumps and later observations still go to Jev.
+- Run `node scripts/replay-compaction.ts TRANSCRIPT LEDGER` with the original
+  December 19 session and its daily ledger. The optional arguments are the
+  prune cap, recent row count and observation budget, in that order. The
+  harness reconstructs keep/drop decisions at recorded boundaries and replays
+  later lookups. Its counts measure retained evidence and matches to pruned
+  calls. They cannot predict which requests a live model will choose.
+- With images alone the WebKit checks disappeared. The reservation retained
+  them over all six later cuts, including the negative scroll-pocket probe.
+  Counting only original calls, removals and matching retries within lines
+  177772–183403 gives 10 matches before and 2 after (images 8 and 0).
+  Including inherited keys gives 13 and 4 (images 9 and 0). The 10:23
+  correction survived the five remaining cuts. The transcript records the
+  probes behind the hypothesis. It has no standalone conclusion at 10:11.
+- The six-row tail, 80% ceiling and 250k window stay in place. A tail of 18
+  pushed one reduction below 25%, a 65% ceiling changed no decision and a
+  ten-minute cooldown could overshoot the window on all five short intervals.
 
 ## 2. Moving the compacted context to a new chat
 
@@ -256,7 +275,7 @@ with the monitor after a day of work ("Окно автосжатия" (autocompa
 subagents are still not compacted, the variable does not apply to them: then it is needed in
 `env` of `~/.claude/settings.json` (a new process is required).
 
-## 7. Folding old dialog text (0.4.0)
+## 7. Folding old dialog text
 
 Compaction (the vendored library) only ever touches tool calls. In a long chat
 the text around them piles up: earlier answers, agent reports repeated whole in
@@ -264,15 +283,25 @@ the text around them piles up: earlier answers, agent reports repeated whole in
 carried ~96k tokens of it and wrote it into the cache again at each of its 67
 compactions; the floor after a compaction rose from 130k to 211k over the day.
 
-At every compaction (ours, Claude Code's, mid-turn, in subagents) the mod now
-also folds old dialog messages: a folded message keeps its first lines (300
-chars; a monitor event 120) and a pointer to `outputs/<session>/folded/`
-where the full text is. A notification keeps its envelope (task id, status,
-summary); only its result or event body folds.
+The mod folds standalone dialog into a hidden plugin reminder for the next
+request of the same loop. Each excerpt marks an earlier message, its role,
+the UTC time the mod saw it arrive, its first lines (300 characters or 120
+for a monitor event) and the full text's path under `outputs/<session>/folded/`.
+Notifications retain their task id, status and summary.
+
+Claude Code's compact hook accepts a handle for a whole original row. A
+replacement has no timestamp field and appears as a fresh message. The mod
+therefore keeps the original whenever it cannot date it unambiguously
+(including resumed history), archive it or queue the excerpt through
+`$.session.append`. It ignores rows replayed after a compact boundary.
+Precompute and reductions below the trigger's minimum queue nothing. Folds
+share the prune cap with tool calls, allowing for the reminder's size.
+If the engine exits before delivering a queued reminder, the archive still
+holds the original text.
 
 - Candidates: older than the newest `compaction.foldKeepTurns` prompts (2), or
   a notification a newer one of the same task supersedes; answers and agent
-  results of 800+ chars, pastes of 3000+, monitor events whose body would
+  results of 800+ chars, pastes of 4250+, monitor events whose body would
   shrink by at least 250 chars; never the first message, the pinned newest
   messages, or text folded before.
 - Jev is asked one `noul` per candidate ("must stay verbatim", with the start
